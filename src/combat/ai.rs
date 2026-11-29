@@ -171,7 +171,9 @@ pub fn choose_action_at_separation(
 mod tests {
     use super::*;
     use crate::character::Attributes;
-    use crate::combat::engine::{CombatEvent, resolve_action};
+    use crate::combat::effects::ActiveEffects;
+    use crate::combat::engine::{CombatEvent, DuelContext, resolve_action_positioned};
+    use crate::combat::position::{CombatSide, DuelPositions};
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -498,15 +500,43 @@ mod tests {
         let (mut wins, mut losses) = (0, 0);
         for seed in 0..500 {
             let mut rng = rng(seed);
+            let mut effects = ActiveEffects::default();
+            let mut positions = DuelPositions::starting();
             let (mut a, mut b) = (player, strigoi);
             for _ in 0..500 {
                 let action = choose_action(&a, &b, &AiProfile::default(), &mut rng);
-                if resolve_action(&mut a, &mut b, action, &mut rng).contains(&CombatEvent::Defeated)
+                if resolve_action_positioned(
+                    &mut a,
+                    &mut b,
+                    action,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
+                    CombatSide::Player,
+                    &mut rng,
+                )
+                .unwrap()
+                .combat
+                .contains(&CombatEvent::Defeated)
                 {
                     break;
                 }
                 let action = choose_action(&b, &a, &AiProfile::default(), &mut rng);
-                if resolve_action(&mut b, &mut a, action, &mut rng).contains(&CombatEvent::Defeated)
+                if resolve_action_positioned(
+                    &mut b,
+                    &mut a,
+                    action,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
+                    CombatSide::Enemy,
+                    &mut rng,
+                )
+                .unwrap()
+                .combat
+                .contains(&CombatEvent::Defeated)
                 {
                     break;
                 }

@@ -221,8 +221,6 @@ impl DescriptorContext {
             turn: CombatTurn {
                 side: CombatSide::Player,
                 over: false,
-                player_blocking: false,
-                enemy_blocking: false,
             },
             separation: MIN_SEPARATION,
             player_wall_pinned: false,
@@ -598,8 +596,6 @@ mod tests {
     const PLAYER_TURN: CombatTurn = CombatTurn {
         side: CombatSide::Player,
         over: false,
-        player_blocking: false,
-        enemy_blocking: false,
     };
 
     /// The old `CLOSE`/`FAR` bands' world-unit separations, for legality
@@ -979,7 +975,6 @@ mod tests {
         let enemy_turn_over = CombatTurn {
             side: CombatSide::Enemy,
             over: true,
-            ..PLAYER_TURN
         };
         // Presentation-busy outranks every turn/reach/stamina condition,
         // even when all of them also apply (out of reach, out of stamina).
