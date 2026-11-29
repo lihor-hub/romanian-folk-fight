@@ -22,6 +22,7 @@ const LINE: f32 = 16.0;
 const TILE: f32 = 18.0;
 pub(super) const GAP: f32 = 8.0;
 const PADDING: f32 = 6.0;
+const STRIP_BORDER: f32 = 1.0;
 // Header + one complete row + overflow cue, including gaps/border/padding.
 const MIN_BAND_HEIGHT: f32 = LINE + TILE + 2.0 + LINE + 4.0 + 2.0 * PADDING + 2.0;
 
@@ -181,7 +182,7 @@ pub(super) fn phone_strip(font: &UiFont) -> impl Bundle {
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(4.0),
             padding: UiRect::all(Val::Px(PADDING)),
-            border: UiRect::all(Val::Px(1.0)),
+            border: UiRect::all(Val::Px(STRIP_BORDER)),
             ..default()
         },
         BackgroundColor(OVERLAY_PANEL),
@@ -437,6 +438,10 @@ fn sync_summaries(
                                 flex_grow: 1.0,
                                 flex_basis: Val::Px(0.0),
                                 min_width: Val::Px(0.0),
+                                // Contain the text measurer's min-content probe
+                                // extent; the final wrapped box owns layout.
+                                // Keep X visible for negative glyph bearings.
+                                overflow: Overflow::clip_y(),
                                 ..default()
                             },
                             TextLayout::linebreak(LineBreak::WordOrCharacter),
@@ -572,9 +577,14 @@ fn place_phone_strip(
                     && window.contains(rect.max)
                     && rect.intersect(stage).is_empty()
                     && rect.intersect(palette_rect).is_empty();
-                overflow = scroll
-                    .iter()
-                    .any(|(node, _, phone)| phone && node.content_size().y > node.size().y + 0.5);
+                // Judge whether the list fits without a cue. Comparing with
+                // the current cue-reduced viewport makes a once-needed cue
+                // sustain its own overflow after content shrinks or resize.
+                let list_capacity = (band.height() - 2.0 * (PADDING + STRIP_BORDER)).max(0.0);
+                overflow = scroll.iter().any(|(node, _, phone)| {
+                    phone
+                        && node.content_size().y > list_capacity / node.inverse_scale_factor() + 0.5
+                });
                 state.needs_details = overflow;
                 *visibility = if state.ready {
                     Visibility::Inherited
@@ -616,6 +626,330 @@ fn place_phone_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_real_text_layout_does_not_request_overflow_details() {
+        use super::super::effect_adapters::fixtures::{FIGHT_BUFF, FIGHT_DEBUFF};
+        use super::super::effects::{ActiveEffects, GUARD};
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::input::InputPlugin,
+            bevy::input_focus::InputFocusPlugin,
+            bevy::input_focus::InputDispatchPlugin,
+            bevy::a11y::AccessibilityPlugin,
+            bevy::picking::DefaultPickingPlugins,
+            WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            },
+            bevy::transform::TransformPlugin,
+            bevy::image::ImagePlugin::default(),
+            bevy::image::TextureAtlasPlugin,
+            bevy::mesh::MeshPlugin,
+            bevy::camera::CameraPlugin,
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+        ));
+        let font = app
+            .world_mut()
+            .resource_mut::<Assets<Font>>()
+            .add(Font::from_bytes(
+                include_bytes!("../../assets/fonts/Alegreya-Variable.ttf").to_vec(),
+            ));
+        let font_resource = UiFont { font };
+        app.insert_resource(UiFont {
+            font: font_resource.font.clone(),
+        });
+        app.insert_resource(Palette::default());
+        app.insert_resource(ViewportInfo {
+            width: 390.0,
+            height: 844.0,
+            is_mobile: true,
+        });
+        let mut owner = ActiveEffects::default();
+        owner
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        owner
+            .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+            .unwrap();
+        owner
+            .apply(FIGHT_BUFF, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
+        app.insert_resource(CombatEffects(owner));
+        app.world_mut().spawn((
+            Camera2d,
+            bevy::camera::RenderTarget::None {
+                size: UVec2::new(390, 844),
+            },
+        ));
+        let before = app.world().resource::<CombatEffects>().0.clone();
+        let root = app.world_mut().spawn(phone_strip(&font_resource)).id();
+        let stage = app
+            .world_mut()
+            .spawn(Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(275.75),
+                width: Val::Px(390.0),
+                height: Val::Px(292.5),
+                ..default()
+            })
+            .id();
+        app.world_mut().entity_mut(stage).add_child(root);
+        let palette = app
+            .world_mut()
+            .spawn((
+                ActionBarRoot,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(16.0),
+                    top: Val::Px(708.0),
+                    width: Val::Px(358.0),
+                    height: Val::Px(120.0),
+                    ..default()
+                },
+            ))
+            .id();
+        app.insert_resource(LetterboxRect {
+            position: Vec2::new(0.0, 275.75),
+            size: Vec2::new(390.0, 292.5),
+        });
+        {
+            let mut node = app.world_mut().get_mut::<Node>(root).unwrap();
+            node.display = Display::Flex;
+            node.width = Val::Px(374.0);
+            node.max_height = Val::Px(123.75);
+            node.left = Val::Px(8.0);
+            node.top = Val::Px(577.0);
+        }
+        app.add_systems(Update, sync_summaries);
+        app.add_systems(
+            PostUpdate,
+            place_phone_strip
+                .after(UiSystems::Layout)
+                .before(TransformSystems::Propagate),
+        );
+        for _ in 0..12 {
+            app.update();
+        }
+        let scroll = app
+            .world_mut()
+            .query_filtered::<&ComputedNode, With<PhoneScroll>>()
+            .single(app.world())
+            .unwrap();
+        println!(
+            "real-font scroll size={:?} content={:?}",
+            scroll.size(),
+            scroll.content_size()
+        );
+        assert!(
+            scroll.size().min_element() > 0.0,
+            "real UI layout must have resolved"
+        );
+        assert!(
+            scroll.content_size().y <= scroll.size().y + 0.5,
+            "normal fully shown fixture must not request overflow details"
+        );
+        let state = app.world().get::<PhoneEffectStrip>(root).unwrap();
+        assert!(state.ready && !state.needs_details);
+        let cue = app
+            .world_mut()
+            .query_filtered::<Entity, With<OverflowCue>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(app.world().get::<Node>(cue).unwrap().display, Display::None);
+        let assert_glyph_boxes = |world: &mut World| {
+            for (text, style, node, layout) in world
+                .query::<(
+                    &EffectSummaryText,
+                    &Node,
+                    &ComputedNode,
+                    &bevy::text::TextLayoutInfo,
+                )>()
+                .iter(world)
+            {
+                if text.shape {
+                    continue;
+                }
+                assert_eq!(
+                    style.overflow.x,
+                    bevy::ui::OverflowAxis::Visible,
+                    "negative horizontal bearings must remain visible"
+                );
+                assert!(!layout.glyphs.is_empty());
+                assert!(
+                    layout.size.y <= node.size().y + 0.5,
+                    "full wrapped block must be allocated, not truncated"
+                );
+                let bounds = Rect::from_corners(Vec2::ZERO, node.size()).inflate(0.5);
+                for glyph in &layout.glyphs {
+                    let ink = Rect::from_center_size(glyph.position, glyph.atlas_info.rect.size());
+                    assert!(
+                        bounds.min.y <= ink.min.y && bounds.max.y >= ink.max.y,
+                        "vertical containment cannot clip real glyph ink: {ink:?} vs {bounds:?}"
+                    );
+                }
+            }
+        };
+        assert_glyph_boxes(app.world_mut());
+        // Enough space without a cue, but a stale cue would consume that space.
+        app.world_mut().get_mut::<Node>(palette).unwrap().top = Val::Px(656.0);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(
+            !app.world()
+                .get::<PhoneEffectStrip>(root)
+                .unwrap()
+                .needs_details
+        );
+        let labels: Vec<_> = app
+            .world_mut()
+            .query::<(Entity, &EffectSummaryText, &Text)>()
+            .iter(app.world())
+            .filter(|(_, text, _)| !text.shape)
+            .map(|(entity, _, text)| (entity, text.0.clone()))
+            .collect();
+        for (entity, _) in &labels {
+            app.world_mut().get_mut::<Text>(*entity).unwrap().0="Imobilizat cu efect foarte lung pentru verificarea înfășurării textului · 3 acțiuni".into();
+        }
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(
+            app.world()
+                .get::<PhoneEffectStrip>(root)
+                .unwrap()
+                .needs_details,
+            "genuine wrapped overflow must keep the existing pause access and cue"
+        );
+        assert_eq!(app.world().get::<Node>(cue).unwrap().display, Display::Flex);
+        assert_glyph_boxes(app.world_mut());
+        assert!(
+            app.world_mut()
+                .query::<(&EffectSummaryText, &bevy::text::TextLayoutInfo)>()
+                .iter(app.world())
+                .filter(|(text, _)| !text.shape)
+                .all(|(_, layout)| layout.glyphs.iter().any(|glyph| glyph.line_index > 0)),
+            "positive control really wraps across multiple lines"
+        );
+        for (entity, text) in labels {
+            app.world_mut().get_mut::<Text>(entity).unwrap().0 = text;
+        }
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(
+            !app.world()
+                .get::<PhoneEffectStrip>(root)
+                .unwrap()
+                .needs_details,
+            "removed overflow must not leave a self-sustaining cue"
+        );
+        assert_eq!(app.world().get::<Node>(cue).unwrap().display, Display::None);
+        assert_glyph_boxes(app.world_mut());
+        assert_eq!(app.world().resource::<CombatEffects>().0, before);
+    }
+
+    #[test]
+    fn phone_layout_measured_fixture_does_not_request_overflow_details() {
+        use super::super::effect_adapters::fixtures::{FIGHT_BUFF, FIGHT_DEBUFF};
+        use super::super::effects::{ActiveEffects, GUARD};
+        use bevy::ecs::system::{RunSystemOnce, SystemState};
+        use bevy::ui::{FixedMeasure, LayoutContext, NodeMeasure, ui_surface::UiSurface};
+        let mut world = World::new();
+        world.insert_resource(UiFont::default());
+        world.insert_resource(Palette::default());
+        world.insert_resource(ViewportInfo {
+            width: 390.0,
+            height: 844.0,
+            is_mobile: true,
+        });
+        let mut owner = ActiveEffects::default();
+        owner
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        owner
+            .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+            .unwrap();
+        owner
+            .apply(FIGHT_BUFF, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
+        world.insert_resource(CombatEffects(owner));
+        let root = world.spawn(phone_strip(&UiFont::default())).id();
+        world.run_system_once(sync_summaries).unwrap();
+        let scroll = world
+            .query_filtered::<Entity, With<PhoneScroll>>()
+            .single(&world)
+            .unwrap();
+        let cue = world
+            .query_filtered::<Entity, With<OverflowCue>>()
+            .single(&world)
+            .unwrap();
+        {
+            let mut node = world.get_mut::<Node>(root).unwrap();
+            node.display = Display::Flex;
+            node.width = Val::Px(374.0);
+            node.max_height = Val::Px(123.75);
+            node.left = Val::Px(8.0);
+            node.top = Val::Px(577.0);
+        }
+        // Use the actual CI fixture's measured one-line16px text metrics,
+        // through Bevy's real layout surface and the production node factory.
+        let context = LayoutContext {
+            scale_factor: 1.0,
+            physical_size: Vec2::new(390.0, 844.0),
+        };
+        for show_cue in [false, true] {
+            world.get_mut::<Node>(cue).unwrap().display = if show_cue {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            let mut surface = UiSurface::default();
+            let entities: Vec<_> = world
+                .query_filtered::<Entity, With<Node>>()
+                .iter(&world)
+                .collect();
+            for entity in &entities {
+                let measure = world.get::<Text>(*entity).map(|_| {
+                    NodeMeasure::Fixed(FixedMeasure {
+                        size: Vec2::new(100.0, 16.0),
+                    })
+                });
+                surface.upsert_node(
+                    &context,
+                    *entity,
+                    world.get::<Node>(*entity).unwrap(),
+                    measure,
+                );
+            }
+            for entity in &entities {
+                if let Some(children) = world.get::<Children>(*entity) {
+                    surface.update_children(*entity, children.iter());
+                }
+            }
+            let mut buffers =
+                SystemState::<Query<&mut bevy::text::ComputedTextBlock>>::new(&mut world);
+            surface.compute_layout(
+                root,
+                UVec2::new(390, 844),
+                &mut buffers.get_mut(&mut world).unwrap(),
+                &mut bevy::text::FontCx::default(),
+            );
+            let (layout, _) = surface.get_layout(scroll, true).unwrap();
+            let (outer, _) = surface.get_layout(root, true).unwrap();
+            println!("cue={show_cue} strip={outer:?} scroll={layout:?}");
+            assert!(
+                layout.content_size.height <= layout.size.height + 0.5,
+                "fully shown measured fixture must not request overflow details (cue={show_cue})"
+            );
+        }
+    }
 
     #[test]
     fn phone_band_is_derived_from_current_stage_window_and_palette() {
