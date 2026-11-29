@@ -18,7 +18,7 @@ use crate::ui_widgets::focus::{FocusNavigationPlugin, FocusNavigationSet};
 use super::action_palette;
 use super::actions::ExtraDescriptors;
 use super::ai::{self, AiProfile};
-use super::effects::{ActiveEffects, EffectiveStats, LifecycleEvent};
+use super::effects::{ActiveEffects, EffectError, EffectiveStats, LifecycleEvent};
 use super::engine::{self, CombatAction, CombatEvent};
 use super::hud;
 use super::pause::{self, PauseState};
@@ -119,6 +119,7 @@ pub struct CombatPlugin;
 impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(pause::PausePlugin)
+            .add_plugins(super::effect_ui::EffectUiPlugin)
             // #213: shared keyboard/gamepad focus navigation — see
             // `crate::ui_widgets::focus`'s module docs. `handle_action_buttons`/
             // `handle_category_buttons` below are ordered `.after(FocusNavigationSet)`
@@ -287,9 +288,10 @@ fn player_input(
     keys: Res<ButtonInput<KeyCode>>,
     turn: Option<Res<CombatTurn>>,
     presentation: Option<Res<CombatPresentation>>,
+    effects: Option<Res<CombatEffects>>,
     mut actions: MessageWriter<PlayerActionEvent>,
 ) {
-    let Some(turn) = turn else {
+    let (Some(turn), Some(effects)) = (turn, effects) else {
         return;
     };
     if presentation
@@ -313,7 +315,12 @@ fn player_input(
     ];
     for (key, action) in mappings {
         if keys.just_pressed(key) {
-            actions.write(PlayerActionEvent(action));
+            if action
+                .effect_restriction(&effects.0, CombatSide::Player)
+                .is_none()
+            {
+                actions.write(PlayerActionEvent(action));
+            }
             return;
         }
     }
@@ -436,6 +443,19 @@ fn enemy_turn(
         positions.retreat_space(CombatSide::Enemy),
         &mut rng.0,
     );
+    // Keep the existing policy and its single RNG pass intact. An unavailable
+    // choice must not wedge the enemy turn; only this AI caller substitutes
+    // Rest. Both current restriction classes spare Rest, so it is always legal
+    // (including zero gain). Reevaluate if a future class can restrict Rest.
+    // Direct commands still hit the resolver's exact no-op rejection gate.
+    let action = if action
+        .effect_restriction(&effects.0, CombatSide::Enemy)
+        .is_some()
+    {
+        CombatAction::Rest
+    } else {
+        action
+    };
     if !apply_action(
         action,
         CombatSide::Enemy,
@@ -510,6 +530,9 @@ fn apply_action(
     );
     let resolution = match resolution {
         Ok(resolution) => resolution,
+        // A normal legality rejection is inert, including diagnostic/combat
+        // logs. Other lifecycle failures retain the existing error handling.
+        Err(EffectError::ActionRestricted(_)) => return false,
         Err(error) => {
             error!("combat effect application rejected: {error:?}");
             return false;
@@ -544,7 +567,9 @@ mod tests {
     use crate::arena::ArenaPlugin;
     use crate::arena::animation::FighterClip;
     use crate::character::stats::{CRIT_PERCENT_CAP, HIT_PERCENT_MIN};
-    use crate::combat::effects::{GUARD, GUARD_ID, RemovalReason};
+    use crate::combat::effects::{
+        ActionRestriction, EffectDefinition, EffectId, GUARD, GUARD_ID, RemovalReason,
+    };
     use crate::core::CorePlugin;
     use crate::creation::PlayerCharacter;
     use crate::flow::FlowPlugin;
@@ -1009,6 +1034,404 @@ mod tests {
             before.on(CombatSide::Player).collect::<Vec<_>>(),
             "the opponent's resolved action cannot tick the target's Guard"
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RejectedDuelState {
+        pools: ((i32, i32), (i32, i32)),
+        attributes: (Attributes, Attributes),
+        positions: DuelPositions,
+        turn: CombatTurn,
+        effects: ActiveEffects,
+        rng_position: u128,
+        next_roll: u32,
+        presentation: String,
+        clips: (FighterClip, FighterClip),
+    }
+
+    fn rejected_duel_state(app: &mut App) -> RejectedDuelState {
+        let attributes = (
+            *app.world_mut()
+                .query_filtered::<&Attributes, With<PlayerFighter>>()
+                .single(app.world())
+                .unwrap(),
+            *app.world_mut()
+                .query_filtered::<&Attributes, With<EnemyFighter>>()
+                .single(app.world())
+                .unwrap(),
+        );
+        RejectedDuelState {
+            pools: (player_pools(app), enemy_pools(app)),
+            attributes,
+            positions: positions(app),
+            turn: turn(app),
+            effects: app.world().resource::<CombatEffects>().0.clone(),
+            rng_position: app.world().resource::<CombatRng>().0.get_word_pos(),
+            next_roll: app
+                .world()
+                .resource::<CombatRng>()
+                .0
+                .clone()
+                .random_range(0..100u32),
+            presentation: format!("{:?}", app.world().resource::<CombatPresentation>()),
+            clips: (clip::<PlayerFighter>(app), clip::<EnemyFighter>(app)),
+        }
+    }
+
+    fn app_with_restriction(restriction: ActionRestriction) -> App {
+        use crate::combat::effect_adapters::fixtures::FIGHT_DEBUFF;
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        let definition = EffectDefinition {
+            id: EffectId("fixture-input-restriction"),
+            restrictions: match restriction {
+                ActionRestriction::Movement => &[ActionRestriction::Movement],
+                ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+            },
+            ..FIGHT_DEBUFF
+        };
+        {
+            let mut effects = app.world_mut().resource_mut::<CombatEffects>();
+            effects
+                .0
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            effects
+                .0
+                .apply(definition, CombatSide::Enemy, CombatSide::Player)
+                .unwrap();
+        }
+        app.world_mut()
+            .resource_mut::<Messages<CombatLogEvent>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<Messages<EffectLifecycleEvent>>()
+            .clear();
+        app.world_mut()
+            .resource_mut::<Messages<PlayerActionEvent>>()
+            .clear();
+        app
+    }
+
+    fn base_rule_snapshot<M: Component>(app: &mut App) -> engine::FighterState {
+        let (attributes, equipment, hp, stamina) = app
+            .world_mut()
+            .query_filtered::<(&Attributes, &Equipment, &Health, &Stamina), With<M>>()
+            .single(app.world())
+            .unwrap();
+        engine::FighterState {
+            hp: hp.current,
+            stamina: stamina.current,
+            attributes: *attributes,
+            damage_bonus: equipment.total_damage_bonus(),
+            armor: equipment.total_armor(),
+        }
+    }
+
+    fn enemy_strike_seed(
+        enemy: &engine::FighterState,
+        player: &engine::FighterState,
+        profile: &AiProfile,
+        positions: DuelPositions,
+    ) -> (u64, CombatAction, ChaCha8Rng) {
+        for seed in 0..256 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let action = ai::choose_action_at_separation(
+                enemy,
+                player,
+                profile,
+                positions.separation(),
+                positions.retreat_space(CombatSide::Enemy),
+                &mut rng,
+            );
+            if matches!(
+                action,
+                CombatAction::QuickStrike | CombatAction::NormalStrike | CombatAction::HeavyStrike
+            ) {
+                return (seed, action, rng);
+            }
+        }
+        panic!("reference policy must produce a strike in this full-stamina in-reach fixture");
+    }
+
+    #[test]
+    fn enemy_restrictions_fall_back_to_one_legal_rest_without_reroll_or_deadlock() {
+        use crate::combat::effects::Duration as EffectDuration;
+        for restriction in [ActionRestriction::Movement, ActionRestriction::Strikes] {
+            let mut app = test_app();
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::ZERO,
+            ));
+            if restriction == ActionRestriction::Movement {
+                let mut positions = app.world_mut().resource_mut::<DuelPositions>();
+                positions.retreat(CombatSide::Enemy, crate::combat::position::STEP_DISTANCE);
+                positions.retreat(CombatSide::Enemy, crate::combat::position::STEP_DISTANCE);
+            }
+            let enemy = base_rule_snapshot::<EnemyFighter>(&mut app);
+            let player = base_rule_snapshot::<PlayerFighter>(&mut app);
+            let profile = *app
+                .world_mut()
+                .query::<&AiProfile>()
+                .single(app.world())
+                .unwrap();
+            let positions = positions(&app);
+            let (seed, selected, expected_rng) = if restriction == ActionRestriction::Strikes {
+                enemy_strike_seed(&enemy, &player, &profile, positions)
+            } else {
+                let mut rng = ChaCha8Rng::seed_from_u64(17);
+                let action = ai::choose_action_at_separation(
+                    &enemy,
+                    &player,
+                    &profile,
+                    positions.separation(),
+                    positions.retreat_space(CombatSide::Enemy),
+                    &mut rng,
+                );
+                (17, action, rng)
+            };
+            let definition = EffectDefinition {
+                id: EffectId("fixture-enemy-caller-lock"),
+                restrictions: match restriction {
+                    ActionRestriction::Movement => &[ActionRestriction::Movement],
+                    ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                },
+                ..GUARD
+            };
+            {
+                let mut owner = app.world_mut().resource_mut::<CombatEffects>();
+                owner
+                    .0
+                    .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+                    .unwrap();
+                owner
+                    .0
+                    .apply(definition, CombatSide::Player, CombatSide::Enemy)
+                    .unwrap();
+                owner
+                    .0
+                    .apply(
+                        EffectDefinition {
+                            id: EffectId("fixture-untouched-opponent"),
+                            duration: EffectDuration::Actions(2),
+                            ..GUARD
+                        },
+                        CombatSide::Player,
+                        CombatSide::Player,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    selected.effect_restriction(&owner.0, CombatSide::Enemy),
+                    Some(restriction)
+                );
+            }
+            app.world_mut().resource_mut::<CombatRng>().0 = ChaCha8Rng::seed_from_u64(seed);
+            app.world_mut().resource_mut::<CombatTurn>().side = CombatSide::Enemy;
+            app.world_mut()
+                .resource_mut::<Messages<CombatLogEvent>>()
+                .clear();
+            app.world_mut()
+                .resource_mut::<Messages<EffectLifecycleEvent>>()
+                .clear();
+            app.update();
+            assert_eq!(
+                app.world().resource::<CombatTurn>().side,
+                CombatSide::Player,
+                "{restriction:?} must not wedge the enemy turn"
+            );
+            assert!(presentation_busy(&app));
+            assert_eq!(
+                base_rule_snapshot::<EnemyFighter>(&mut app),
+                enemy,
+                "full-stamina Rest is accepted even at zero gain"
+            );
+            assert_eq!(base_rule_snapshot::<PlayerFighter>(&mut app), player);
+            assert_eq!(self::positions(&app), positions);
+            assert_eq!(
+                app.world().resource::<CombatRng>().0,
+                expected_rng,
+                "selection runs once and Rest consumes no RNG"
+            );
+            let logs: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<CombatLogEvent>>()
+                .drain()
+                .collect();
+            assert!(matches!(
+                logs.as_slice(),
+                [CombatLogEvent {
+                    actor: CombatSide::Enemy,
+                    action: CombatAction::Rest,
+                    event: CombatEvent::Rested { amount: 0 }
+                }]
+            ));
+            let lifecycle: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<EffectLifecycleEvent>>()
+                .drain()
+                .collect();
+            assert_eq!(
+                lifecycle.len(),
+                2,
+                "enemy Guard and one-action lock expire on its accepted Rest"
+            );
+            for EffectLifecycleEvent(event) in lifecycle {
+                assert!(
+                    matches!(event, LifecycleEvent::Removed { effect, reason: RemovalReason::Expired } if effect.target == CombatSide::Enemy)
+                );
+            }
+            let remaining: Vec<_> = app.world().resource::<CombatEffects>().0.iter().collect();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].target, CombatSide::Player);
+            assert_eq!(remaining[0].remaining, EffectDuration::Actions(2));
+            advance_presentation(&mut app);
+            assert!(
+                !presentation_busy(&app),
+                "ordinary accepted-action presentation finishes"
+            );
+            assert_eq!(
+                app.world().resource::<CombatTurn>().side,
+                CombatSide::Player
+            );
+        }
+    }
+
+    #[test]
+    fn unrestricted_enemy_matches_reference_selection_resolution_and_next_rng() {
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        let mut enemy = base_rule_snapshot::<EnemyFighter>(&mut app);
+        let mut player = base_rule_snapshot::<PlayerFighter>(&mut app);
+        let profile = *app
+            .world_mut()
+            .query::<&AiProfile>()
+            .single(app.world())
+            .unwrap();
+        let mut expected_positions = positions(&app);
+        let (seed, action, mut expected_rng) =
+            enemy_strike_seed(&enemy, &player, &profile, expected_positions);
+        let mut expected_owner = app.world().resource::<CombatEffects>().0.clone();
+        let expected = engine::resolve_action_positioned(
+            &mut enemy,
+            &mut player,
+            action,
+            engine::DuelContext {
+                positions: &mut expected_positions,
+                effects: &mut expected_owner,
+            },
+            CombatSide::Enemy,
+            &mut expected_rng,
+        )
+        .unwrap();
+        app.world_mut().resource_mut::<CombatRng>().0 = ChaCha8Rng::seed_from_u64(seed);
+        app.world_mut().resource_mut::<CombatTurn>().side = CombatSide::Enemy;
+        app.world_mut()
+            .resource_mut::<Messages<CombatLogEvent>>()
+            .clear();
+        app.update();
+        assert_eq!(base_rule_snapshot::<EnemyFighter>(&mut app), enemy);
+        assert_eq!(base_rule_snapshot::<PlayerFighter>(&mut app), player);
+        assert_eq!(positions(&app), expected_positions);
+        assert_eq!(app.world().resource::<CombatEffects>().0, expected_owner);
+        assert_eq!(app.world().resource::<CombatRng>().0, expected_rng);
+        assert_eq!(
+            app.world()
+                .resource::<CombatRng>()
+                .0
+                .clone()
+                .random_range(0..100u32),
+            expected_rng.random_range(0..100u32)
+        );
+        let actual: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<CombatLogEvent>>()
+            .drain()
+            .map(|event| (event.actor, event.action, event.event))
+            .collect();
+        let expected: Vec<_> = expected
+            .combat
+            .into_iter()
+            .map(|event| (CombatSide::Enemy, action, event))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn direct_restricted_commands_leave_every_duel_and_presentation_stream_unchanged() {
+        use CombatAction::*;
+        for (restriction, actions) in [
+            (
+                ActionRestriction::Movement,
+                [StepForward, StepBack, LeapForward],
+            ),
+            (
+                ActionRestriction::Strikes,
+                [QuickStrike, NormalStrike, HeavyStrike],
+            ),
+        ] {
+            let mut app = app_with_restriction(restriction);
+            let before = rejected_duel_state(&mut app);
+            for action in actions {
+                app.world_mut().write_message(PlayerActionEvent(action));
+                app.update();
+                assert_eq!(
+                    rejected_duel_state(&mut app),
+                    before,
+                    "direct {action:?} must not pass the turn/start presentation/spend pools/advance effects/consume RNG"
+                );
+                assert!(
+                    app.world()
+                        .resource::<Messages<CombatLogEvent>>()
+                        .is_empty()
+                );
+                assert!(
+                    app.world()
+                        .resource::<Messages<EffectLifecycleEvent>>()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn restricted_debug_keys_never_emit_commands_or_change_the_duel() {
+        for (restriction, keys) in [
+            (
+                ActionRestriction::Movement,
+                [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7],
+            ),
+            (
+                ActionRestriction::Strikes,
+                [KeyCode::Digit1, KeyCode::Digit8, KeyCode::Digit2],
+            ),
+        ] {
+            let mut app = app_with_restriction(restriction);
+            let before = rejected_duel_state(&mut app);
+            for key in keys {
+                press(&mut app, key);
+                assert!(
+                    app.world()
+                        .resource::<Messages<PlayerActionEvent>>()
+                        .is_empty(),
+                    "{key:?} must be rejected before command emission"
+                );
+                assert_eq!(rejected_duel_state(&mut app), before);
+                assert!(
+                    app.world()
+                        .resource::<Messages<CombatLogEvent>>()
+                        .is_empty()
+                );
+                assert!(
+                    app.world()
+                        .resource::<Messages<EffectLifecycleEvent>>()
+                        .is_empty()
+                );
+            }
+        }
     }
 
     #[test]

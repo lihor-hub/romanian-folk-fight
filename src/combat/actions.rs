@@ -30,12 +30,16 @@
 
 use crate::character::{Attributes, stats};
 
+use super::effects::{ActionRestriction, ActiveEffects, EffectiveStats};
 use super::engine::{
     CombatAction, HEAVY_STRIKE_BASE_HIT, NORMAL_STRIKE_BASE_HIT, QUICK_STRIKE_BASE_HIT,
     REST_RESTORE,
 };
 use super::position::{CombatSide, MAX_SEPARATION, MIN_SEPARATION, in_melee_reach};
 use super::systems::CombatTurn;
+
+pub const EFFECT_MOVEMENT_DISABLED_REASON: &str = "Efect: mișcare blocată.";
+pub const EFFECT_STRIKES_DISABLED_REASON: &str = "Efect: lovituri blocate.";
 
 /// Stable, kebab-case identifier for one action descriptor — what
 /// registration/lookup keys off of (not the `CombatAction` enum directly, so
@@ -182,7 +186,7 @@ pub const ALL_ACTIONS: [CombatAction; 8] = [
 /// descriptor generation stays a pure function, unit-testable without a
 /// Bevy `World`.
 #[derive(Debug, Clone, Copy)]
-pub struct DescriptorContext {
+pub struct DescriptorContext<'a> {
     pub turn: CombatTurn,
     /// Derived world-unit separation between the two fighters — the
     /// projection of `combat::position::DuelPositions` every reach/movement
@@ -198,9 +202,12 @@ pub struct DescriptorContext {
     pub player_attributes: Attributes,
     pub enemy_attributes: Attributes,
     pub presentation_busy: bool,
+    /// Borrow the sole duel owner. None is only for cosmetic pre-duel spawn
+    /// and explicit no-effect pure fixtures, never a second effect store.
+    pub effects: Option<&'a super::effects::ActiveEffects>,
 }
 
-impl DescriptorContext {
+impl DescriptorContext<'_> {
     /// A permissive context for the action bar's very first (cosmetic)
     /// spawn, before [`CombatTurn`] exists: `combat::systems::init_turn`
     /// only inserts it once both fighters are queryable, so
@@ -228,6 +235,7 @@ impl DescriptorContext {
             player_attributes: Attributes::default(),
             enemy_attributes: Attributes::default(),
             presentation_busy: false,
+            effects: None,
         }
     }
 }
@@ -450,7 +458,9 @@ fn hit_chance(action: CombatAction, attacker: &Attributes, defender: &Attributes
 /// 2. **Turn over** — the duel has already ended; nothing is ever legal
 ///    again this fight.
 /// 3. **Not your turn** — it is the enemy's turn.
-/// 4. **Per-action legality** (only reached once 1–3 all pass, i.e. it is
+/// 4. **Effect restriction** — only the covered action class, read from the
+///    shared owner; never disables Guard/Rest or the other action class.
+/// 5. **Per-action legality** (only reached once 1–4 all pass, i.e. it is
 ///    live and the player's turn):
 ///    - Strikes ([`CombatAction::QuickStrike`]/[`CombatAction::NormalStrike`]/
 ///      [`CombatAction::HeavyStrike`]):
@@ -471,7 +481,7 @@ fn hit_chance(action: CombatAction, attacker: &Attributes, defender: &Attributes
 ///      stand).
 ///
 /// A future action (spell, consumable, ranged attack, taunt/shove) that adds
-/// a *new* kind of constraint (e.g. a mana or item-count gate) extends step 4
+/// a *new* kind of constraint (e.g. a mana or item-count gate) extends step 5
 /// with its own ordered checks inside its `match` arm — steps 1–3 (and every
 /// other action's arm) never change, so its reason always composes with the
 /// existing priority chain rather than needing a second copy of it.
@@ -482,6 +492,7 @@ pub fn action_disabled_reason(
     stamina: i32,
     presentation_busy: bool,
     action: CombatAction,
+    effects: Option<&ActiveEffects>,
 ) -> Option<String> {
     if presentation_busy {
         return Some("Se așteaptă finalizarea acțiunii precedente.".to_string());
@@ -491,6 +502,17 @@ pub fn action_disabled_reason(
     }
     if turn.side != CombatSide::Player {
         return Some("Nu e rândul tău.".to_string());
+    }
+    if let Some(restriction) =
+        effects.and_then(|effects| action.effect_restriction(effects, CombatSide::Player))
+    {
+        return Some(
+            match restriction {
+                ActionRestriction::Movement => EFFECT_MOVEMENT_DISABLED_REASON,
+                ActionRestriction::Strikes => EFFECT_STRIKES_DISABLED_REASON,
+            }
+            .into(),
+        );
     }
     match action {
         CombatAction::QuickStrike | CombatAction::NormalStrike | CombatAction::HeavyStrike => {
@@ -537,6 +559,7 @@ pub fn action_enabled(
     stamina: i32,
     presentation_busy: bool,
     action: CombatAction,
+    effects: Option<&ActiveEffects>,
 ) -> bool {
     action_disabled_reason(
         turn,
@@ -545,6 +568,7 @@ pub fn action_enabled(
         stamina,
         presentation_busy,
         action,
+        effects,
     )
     .is_none()
 }
@@ -559,6 +583,7 @@ fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescri
         ctx.player_stamina,
         ctx.presentation_busy,
         action,
+        ctx.effects,
     );
     let id = action_id(action);
     ActionDescriptor {
@@ -581,10 +606,33 @@ fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescri
 /// [`ExtraDescriptors`] after this — registering a later real action means
 /// adding it to [`ALL_ACTIONS`] (and the small per-action match arms above),
 /// never touching `action_palette`'s rendering code.
-pub fn generate_action_descriptors(ctx: &DescriptorContext) -> Vec<ActionDescriptor> {
+pub fn generate_action_descriptors(ctx: &DescriptorContext<'_>) -> Vec<ActionDescriptor> {
+    let mut projected = *ctx;
+    if let Some(effects) = ctx.effects {
+        projected.player_attributes = effects
+            .effective_stats(
+                CombatSide::Player,
+                EffectiveStats {
+                    attributes: ctx.player_attributes,
+                    damage_bonus: 0,
+                    armor: 0,
+                },
+            )
+            .attributes;
+        projected.enemy_attributes = effects
+            .effective_stats(
+                CombatSide::Enemy,
+                EffectiveStats {
+                    attributes: ctx.enemy_attributes,
+                    damage_bonus: 0,
+                    armor: 0,
+                },
+            )
+            .attributes;
+    }
     ALL_ACTIONS
         .iter()
-        .map(|&action| descriptor_for(action, ctx))
+        .map(|&action| descriptor_for(action, &projected))
         .collect()
 }
 
@@ -603,11 +651,11 @@ mod tests {
     const CLOSE: f32 = MIN_SEPARATION;
     const FAR: f32 = MAX_SEPARATION;
 
-    fn ctx(turn: CombatTurn, stamina: i32) -> DescriptorContext {
+    fn ctx(turn: CombatTurn, stamina: i32) -> DescriptorContext<'static> {
         ctx_at(turn, CLOSE, stamina)
     }
 
-    fn ctx_at(turn: CombatTurn, separation: f32, stamina: i32) -> DescriptorContext {
+    fn ctx_at(turn: CombatTurn, separation: f32, stamina: i32) -> DescriptorContext<'static> {
         ctx_at_wall(turn, separation, false, stamina)
     }
 
@@ -616,7 +664,7 @@ mod tests {
         separation: f32,
         wall_pinned: bool,
         stamina: i32,
-    ) -> DescriptorContext {
+    ) -> DescriptorContext<'static> {
         DescriptorContext {
             turn,
             separation,
@@ -643,7 +691,189 @@ mod tests {
                 magie: 1,
             },
             presentation_busy: false,
+            effects: None,
         }
+    }
+
+    #[test]
+    fn effect_projection_uses_attacker_and_defender_without_changing_base() {
+        use super::super::effect_adapters::fixtures::{FIGHT_BUFF, FIGHT_DEBUFF};
+        use super::super::effects::ActiveEffects;
+        let base = ctx(PLAYER_TURN, 50);
+        let mut effects = ActiveEffects::default();
+        effects
+            .apply(FIGHT_BUFF, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        effects
+            .apply(FIGHT_DEBUFF, CombatSide::Player, CombatSide::Enemy)
+            .unwrap();
+        let before = effects.clone();
+        let actual = generate_action_descriptors(&DescriptorContext {
+            effects: Some(&effects),
+            ..base
+        });
+        let mut projected = base;
+        projected.player_attributes.atac += 2;
+        projected.enemy_attributes.aparare -= 1;
+        let expected = generate_action_descriptors(&projected);
+        assert_eq!(
+            actual, expected,
+            "descriptors must use both effective attribute projections"
+        );
+        assert_ne!(
+            actual[0].hit_chance,
+            generate_action_descriptors(&base)[0].hit_chance
+        );
+        assert_eq!(effects, before);
+    }
+
+    #[test]
+    fn effect_movement_lock_disables_only_movement_descriptors() {
+        use super::super::effect_adapters::fixtures::FIGHT_DEBUFF;
+        use super::super::effects::ActiveEffects;
+        let base = ctx(PLAYER_TURN, 50);
+        let mut effects = ActiveEffects::default();
+        effects
+            .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+            .unwrap();
+        let before = effects.clone();
+        let baseline = generate_action_descriptors(&base);
+        let actual = generate_action_descriptors(&DescriptorContext {
+            effects: Some(&effects),
+            ..base
+        });
+        for (descriptor, unchanged) in actual.iter().zip(&baseline) {
+            if descriptor.category == ActionCategory::Movement {
+                assert!(
+                    !descriptor.enabled,
+                    "{} must respect movement lock",
+                    descriptor.id
+                );
+                assert_eq!(
+                    descriptor.disabled_reason.as_deref(),
+                    Some(EFFECT_MOVEMENT_DISABLED_REASON)
+                );
+            } else {
+                assert_eq!(descriptor, unchanged, "unrelated actions remain unchanged");
+            }
+        }
+        assert_eq!(effects, before);
+    }
+
+    #[test]
+    fn effect_reasons_follow_global_priority_before_position_and_stamina() {
+        use super::super::effect_adapters::fixtures::FIGHT_DEBUFF;
+        use super::super::effects::{EffectDefinition, EffectId};
+        let mut effects = ActiveEffects::default();
+        effects
+            .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+            .unwrap();
+        effects
+            .apply(
+                EffectDefinition {
+                    id: EffectId("fixture-strike-lock"),
+                    restrictions: &[ActionRestriction::Strikes],
+                    ..FIGHT_DEBUFF
+                },
+                CombatSide::Enemy,
+                CombatSide::Player,
+            )
+            .unwrap();
+        for (action, expected) in [
+            (CombatAction::StepBack, EFFECT_MOVEMENT_DISABLED_REASON),
+            (CombatAction::QuickStrike, EFFECT_STRIKES_DISABLED_REASON),
+        ] {
+            let reason = |turn: CombatTurn, busy| {
+                action_disabled_reason(&turn, FAR, true, 0, busy, action, Some(&effects))
+            };
+            assert_eq!(
+                reason(
+                    CombatTurn {
+                        over: true,
+                        side: CombatSide::Enemy
+                    },
+                    true
+                )
+                .as_deref(),
+                Some("Se așteaptă finalizarea acțiunii precedente.")
+            );
+            assert_eq!(
+                reason(
+                    CombatTurn {
+                        over: true,
+                        side: CombatSide::Enemy
+                    },
+                    false
+                )
+                .as_deref(),
+                Some("Lupta s-a încheiat.")
+            );
+            assert_eq!(
+                reason(
+                    CombatTurn {
+                        over: false,
+                        side: CombatSide::Enemy
+                    },
+                    false
+                )
+                .as_deref(),
+                Some("Nu e rândul tău.")
+            );
+            assert_eq!(reason(PLAYER_TURN, false).as_deref(), Some(expected));
+            assert!(!action_enabled(
+                &PLAYER_TURN,
+                FAR,
+                true,
+                0,
+                false,
+                action,
+                Some(&effects)
+            ));
+        }
+        for action in [CombatAction::Block, CombatAction::Rest] {
+            assert!(
+                action_enabled(&PLAYER_TURN, FAR, true, 0, false, action, Some(&effects)),
+                "neither restriction covers Guard/Rest"
+            );
+        }
+    }
+
+    #[test]
+    fn modifiers_without_descriptor_fields_leave_descriptors_unchanged() {
+        use super::super::effect_adapters::fixtures::FIGHT_BUFF;
+        use super::super::effects::{EffectDefinition, EffectId, Stat, StatModifier};
+        let mut effects = ActiveEffects::default();
+        let definition = EffectDefinition {
+            id: EffectId("fixture-unrelated-modifiers"),
+            modifiers: &[
+                StatModifier {
+                    stat: Stat::DamageBonus,
+                    amount: 7,
+                },
+                StatModifier {
+                    stat: Stat::Armor,
+                    amount: 3,
+                },
+            ],
+            ..FIGHT_BUFF
+        };
+        effects
+            .apply(definition, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        effects
+            .apply(definition, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
+        let before = effects.clone();
+        let base = ctx(PLAYER_TURN, 50);
+        assert_eq!(
+            generate_action_descriptors(&DescriptorContext {
+                effects: Some(&effects),
+                ..base
+            }),
+            generate_action_descriptors(&base),
+            "flat damage/armour are not hit-chance, cost, position or availability modifiers"
+        );
+        assert_eq!(effects, before);
     }
 
     // --- id / category / label / pictogram coverage ---
@@ -874,18 +1104,19 @@ mod tests {
         ];
         for (turn, separation, stamina, action, expected, why) in cases {
             assert_eq!(
-                action_enabled(&turn, separation, false, stamina, false, action),
+                action_enabled(&turn, separation, false, stamina, false, action, None),
                 expected,
                 "{why}"
             );
             assert_eq!(
-                action_disabled_reason(&turn, separation, false, stamina, false, action).is_none(),
+                action_disabled_reason(&turn, separation, false, stamina, false, action, None)
+                    .is_none(),
                 expected,
                 "disabled_reason must agree with action_enabled: {why}"
             );
         }
         assert!(
-            !action_enabled(&PLAYER_TURN, CLOSE, false, 50, true, QuickStrike),
+            !action_enabled(&PLAYER_TURN, CLOSE, false, 50, true, QuickStrike, None),
             "presentation busy disables otherwise-valid actions"
         );
     }
@@ -924,7 +1155,7 @@ mod tests {
         ];
         for (turn, separation, stamina, action, expected) in cases {
             assert_eq!(
-                action_disabled_reason(&turn, separation, false, stamina, false, action),
+                action_disabled_reason(&turn, separation, false, stamina, false, action, None),
                 Some(expected.to_string()),
                 "{action:?}"
             );
@@ -936,7 +1167,8 @@ mod tests {
                 false,
                 50,
                 true,
-                CombatAction::QuickStrike
+                CombatAction::QuickStrike,
+                None,
             ),
             Some("Se așteaptă finalizarea acțiunii precedente.".to_string())
         );
@@ -951,7 +1183,8 @@ mod tests {
                 false,
                 50,
                 false,
-                CombatAction::QuickStrike
+                CombatAction::QuickStrike,
+                None,
             ),
             Some("Nu e rândul tău.".to_string())
         );
@@ -960,7 +1193,7 @@ mod tests {
             ..PLAYER_TURN
         };
         assert_eq!(
-            action_disabled_reason(&over, CLOSE, false, 50, false, CombatAction::Rest),
+            action_disabled_reason(&over, CLOSE, false, 50, false, CombatAction::Rest, None),
             Some("Lupta s-a încheiat.".to_string())
         );
     }
@@ -985,7 +1218,8 @@ mod tests {
                 false,
                 0,
                 true,
-                CombatAction::QuickStrike
+                CombatAction::QuickStrike,
+                None,
             ),
             Some("Se așteaptă finalizarea acțiunii precedente.".to_string()),
             "presentation-busy must win over every other simultaneous cause"
@@ -1000,7 +1234,8 @@ mod tests {
                 false,
                 0,
                 false,
-                CombatAction::QuickStrike
+                CombatAction::QuickStrike,
+                None,
             ),
             Some("Lupta s-a încheiat.".to_string()),
             "turn-over must win over not-your-turn and reach/stamina"
@@ -1012,7 +1247,15 @@ mod tests {
         };
         // With the duel still live, not-your-turn outranks reach/stamina.
         assert_eq!(
-            action_disabled_reason(&enemy_turn, FAR, false, 0, false, CombatAction::QuickStrike),
+            action_disabled_reason(
+                &enemy_turn,
+                FAR,
+                false,
+                0,
+                false,
+                CombatAction::QuickStrike,
+                None
+            ),
             Some("Nu e rândul tău.".to_string()),
             "not-your-turn must win over reach/stamina"
         );
@@ -1026,7 +1269,8 @@ mod tests {
                 false,
                 0,
                 false,
-                CombatAction::QuickStrike
+                CombatAction::QuickStrike,
+                None,
             ),
             Some("Prea departe pentru lovitură.".to_string()),
             "reach must win over stamina within a strike's own check"
@@ -1072,14 +1316,30 @@ mod tests {
     fn wall_pinned_disables_step_back_with_its_own_reason_regardless_of_separation() {
         assert!(!position_legal(CombatAction::StepBack, CLOSE, true));
         assert_eq!(
-            action_disabled_reason(&PLAYER_TURN, CLOSE, true, 50, false, CombatAction::StepBack),
+            action_disabled_reason(
+                &PLAYER_TURN,
+                CLOSE,
+                true,
+                50,
+                false,
+                CombatAction::StepBack,
+                None
+            ),
             Some("Ești blocat de perete; nu te mai poți retrage.".to_string())
         );
         // The wall-pinned reason wins over the separation-cap reason when
         // both apply simultaneously (the more fundamental constraint,
         // matching `action_disabled_reason`'s documented priority order).
         assert_eq!(
-            action_disabled_reason(&PLAYER_TURN, FAR, true, 50, false, CombatAction::StepBack),
+            action_disabled_reason(
+                &PLAYER_TURN,
+                FAR,
+                true,
+                50,
+                false,
+                CombatAction::StepBack,
+                None
+            ),
             Some("Ești blocat de perete; nu te mai poți retrage.".to_string())
         );
         for descriptor in generate_action_descriptors(&ctx_at_wall(PLAYER_TURN, CLOSE, true, 50)) {
@@ -1249,7 +1509,7 @@ mod tests {
         assert!((HIT_PERCENT_MIN..=HIT_PERCENT_MAX).contains(&chance));
     }
 
-    impl DescriptorContext {
+    impl DescriptorContext<'_> {
         fn with_attrs(mut self, player: Attributes, enemy: Attributes) -> Self {
             self.player_attributes = player;
             self.enemy_attributes = enemy;

@@ -99,7 +99,7 @@ pub(super) struct LogText;
 /// panels — the same visibility bump `action_palette::ActionButton` already
 /// documents for the desktop scenario.
 #[derive(Component)]
-pub(crate) struct FighterPanelRoot;
+pub(crate) struct FighterPanelRoot(pub CombatSide);
 
 /// Marker for the action-bar container: desktop's flat button row or
 /// phone's category-disclosure stack (#199).
@@ -209,8 +209,9 @@ pub fn log_line(actor: &str, opponent: &str, event: CombatEvent) -> String {
 ///
 /// The root node is sized and positioned from [`LetterboxRect`] (#125)
 /// instead of a full-window `Val::Percent(100.0)`, so every corner-anchored
-/// child (nameplates, the action bar) lands inside the same rect the arena
-/// art occupies rather than bleeding onto the letterbox bars.
+/// desktop child lands inside the same rect the arena art occupies. Phone
+/// palette/effect-strip adapters deliberately use the available window bands;
+/// their bounds derive from the live stage/window/palette geometry.
 /// [`apply_letterbox_to_hud_root`] keeps it in sync across window resizes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_hud(
@@ -256,6 +257,7 @@ pub(super) fn spawn_hud(
                     &palette,
                     panel_alpha(high_contrast, LOG_PANEL_ALPHA),
                 ),
+                super::effect_ui::phone_strip(&ui_font),
             ],
         ))
         .with_children(|parent| {
@@ -360,6 +362,7 @@ fn pause_button(ui_font: &UiFont) -> impl Bundle {
                 Text::new("||"),
                 ui_font.text_font(24.0),
                 TextColor(CREAM),
+                super::effect_ui::PauseEffectAccessLabel,
             )],
         )],
     )
@@ -415,7 +418,7 @@ fn fighter_panel(
     }
     (
         panel_bundle_with_alpha(panel_texture, node, alpha),
-        FighterPanelRoot,
+        FighterPanelRoot(side),
         children![
             (
                 Text::new(""),
@@ -425,6 +428,7 @@ fn fighter_panel(
             ),
             bar(side, Pool::Health, ui_font, palette),
             bar(side, Pool::Stamina, ui_font, palette),
+            super::effect_ui::desktop_summary(side),
         ],
     )
 }
@@ -497,7 +501,23 @@ fn log_panel(
     palette: &Palette,
     alpha: f32,
 ) -> impl Bundle {
-    let node = if is_mobile {
+    let node = log_layout(is_mobile);
+    (
+        panel_bundle_with_alpha(panel_texture, node, alpha),
+        LogPanelRoot,
+        children![(
+            Text::new(""),
+            ui_font.text_font(15.0),
+            TextColor(palette.combat_log_text),
+            LogText,
+        )],
+    )
+}
+
+/// The original placement, shared with the effect-only temporary anchor's
+/// restoration path. Padding still passes through the same panel constructor.
+pub(super) fn log_layout(is_mobile: bool) -> Node {
+    if is_mobile {
         Node {
             position_type: PositionType::Absolute,
             left: Val::Px(12.0),
@@ -515,17 +535,7 @@ fn log_panel(
             padding: UiRect::all(Val::Px(8.0)),
             ..default()
         }
-    };
-    (
-        panel_bundle_with_alpha(panel_texture, node, alpha),
-        LogPanelRoot,
-        children![(
-            Text::new(""),
-            ui_font.text_font(15.0),
-            TextColor(palette.combat_log_text),
-            LogText,
-        )],
-    )
+    }
 }
 
 /// Query for the display data of one side's fighter.
@@ -757,18 +767,12 @@ pub(super) fn apply_responsive_hud_layout(
     for mut node in &mut panels {
         node.width = Val::Px(panel_width);
     }
+    let legacy = log_layout(is_mobile);
     for mut node in &mut logs {
-        if is_mobile {
-            node.left = Val::Px(12.0);
-            node.right = Val::Px(12.0);
-            node.top = Val::Px(96.0);
-            node.width = Val::Auto;
-        } else {
-            node.left = Val::Auto;
-            node.right = Val::Px(12.0);
-            node.top = Val::Px(120.0);
-            node.width = Val::Px(300.0);
-        }
+        node.left = legacy.left;
+        node.right = legacy.right;
+        node.top = legacy.top;
+        node.width = legacy.width;
     }
 }
 
@@ -1031,6 +1035,366 @@ mod tests {
     }
 
     // --- headless screen behavior ---
+
+    #[test]
+    fn effect_summary_widgets_show_owner_labels_and_do_not_tick_on_rebuild() {
+        use crate::combat::effect_adapters::fixtures::{FIGHT_BUFF, FIGHT_DEBUFF};
+        use crate::combat::effects::GUARD;
+        use crate::combat::systems::{CombatEffects, CombatTurn};
+        for mobile in [false, true] {
+            let mut app = test_app();
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::ZERO,
+            ));
+            if mobile {
+                app.insert_resource(ViewportInfo {
+                    width: 390.0,
+                    height: 844.0,
+                    is_mobile: true,
+                });
+            }
+            {
+                let mut effects = app.world_mut().resource_mut::<CombatEffects>();
+                effects
+                    .0
+                    .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                    .unwrap();
+                effects
+                    .0
+                    .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+                    .unwrap();
+                effects
+                    .0
+                    .apply(FIGHT_BUFF, CombatSide::Enemy, CombatSide::Enemy)
+                    .unwrap();
+            }
+            let before = app.world().resource::<CombatEffects>().0.clone();
+            let turn_before = *app.world().resource::<CombatTurn>();
+            let rng_before = app.world().resource::<CombatRng>().0.get_word_pos();
+            for _ in 0..3 {
+                app.update();
+            }
+            let texts = app
+                .world_mut()
+                .query::<&Text>()
+                .iter(app.world())
+                .map(|text| text.0.clone())
+                .collect::<Vec<_>>();
+            for line in [
+                "Apărare · 1 acțiune",
+                "Imobilizat · 3 acțiuni",
+                "Avânt · 3 acțiuni",
+                "[]",
+                "-",
+                "+",
+            ] {
+                assert!(
+                    texts.iter().any(|text| text == line),
+                    "{mobile}: missing summary {line}"
+                );
+            }
+            if mobile {
+                for label in ["Tu", "Adversar"] {
+                    assert!(texts.iter().any(|text| text == label));
+                }
+            }
+            assert_eq!(app.world().resource::<CombatEffects>().0, before);
+            assert_eq!(*app.world().resource::<CombatTurn>(), turn_before);
+            assert_eq!(
+                app.world().resource::<CombatRng>().0.get_word_pos(),
+                rng_before
+            );
+        }
+    }
+
+    #[test]
+    fn effect_log_anchor_reuses_entity_and_restores_legacy_layout_after_resize_and_cure() {
+        use crate::combat::effect_adapters::fixtures::FIGHT_BUFF;
+        use crate::combat::effects::EffectDefinition;
+        use crate::combat::systems::{CombatEffects, CombatTurn};
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        let root = app
+            .world_mut()
+            .query_filtered::<Entity, With<HudScreen>>()
+            .single(app.world())
+            .unwrap();
+        let enemy_panel = app
+            .world_mut()
+            .query::<(Entity, &FighterPanelRoot)>()
+            .iter(app.world())
+            .find(|(_, panel)| panel.0 == CombatSide::Enemy)
+            .unwrap()
+            .0;
+        let log = app
+            .world_mut()
+            .query_filtered::<Entity, With<LogPanelRoot>>()
+            .single(app.world())
+            .unwrap();
+        let original_node = app.world().get::<Node>(log).unwrap().clone();
+        let history = app.world().resource::<CombatLog>().clone();
+        let turn = *app.world().resource::<CombatTurn>();
+        let rng = app.world().resource::<CombatRng>().0.get_word_pos();
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .apply(
+                EffectDefinition {
+                    curable: true,
+                    ..FIGHT_BUFF
+                },
+                CombatSide::Enemy,
+                CombatSide::Enemy,
+            )
+            .unwrap();
+        let effects = app.world().resource::<CombatEffects>().0.clone();
+        for mobile in [false, true, false] {
+            app.insert_resource(ViewportInfo {
+                width: if mobile { 390.0 } else { 1440.0 },
+                height: if mobile { 844.0 } else { 900.0 },
+                is_mobile: mobile,
+            });
+            app.update();
+            app.update();
+            assert_eq!(
+                app.world().get::<ChildOf>(log).unwrap().parent(),
+                if mobile { root } else { enemy_panel }
+            );
+            let node = app.world().get::<Node>(log).unwrap();
+            assert_eq!(
+                node.top,
+                if mobile {
+                    log_layout(true).top
+                } else {
+                    Val::Percent(100.0)
+                }
+            );
+            assert_eq!(node.margin.top, Val::Px(if mobile { 0.0 } else { 8.0 }));
+            assert_eq!(app.world().resource::<CombatLog>(), &history);
+            assert_eq!(
+                app.world().resource::<CombatEffects>().0,
+                effects,
+                "responsive UI never advances effects"
+            );
+            assert_eq!(*app.world().resource::<CombatTurn>(), turn);
+            assert_eq!(app.world().resource::<CombatRng>().0.get_word_pos(), rng);
+            assert_eq!(
+                app.world_mut()
+                    .query_filtered::<Entity, With<LogPanelRoot>>()
+                    .single(app.world())
+                    .unwrap(),
+                log,
+                "no replacement/duplicate/despawn of the live log"
+            );
+        }
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .cure(CombatSide::Enemy, FIGHT_BUFF.id)
+            .unwrap();
+        let cured = app.world().resource::<CombatEffects>().0.clone();
+        app.update();
+        app.update();
+        assert_eq!(app.world().get::<ChildOf>(log).unwrap().parent(), root);
+        assert_eq!(
+            app.world().get::<Node>(log).unwrap(),
+            &original_node,
+            "every legacy style field is restored"
+        );
+        assert_eq!(app.world().resource::<CombatEffects>().0, cured);
+        assert_eq!(app.world().resource::<CombatLog>(), &history);
+    }
+
+    #[test]
+    fn long_stacked_summaries_are_bounded_and_pause_resize_preserves_readonly_focus_and_scroll() {
+        use crate::combat::effect_adapters::fixtures::FIGHT_BUFF;
+        use crate::combat::effect_ui::{EffectSummaryRow, PhoneEffectStrip, SummaryPlacement};
+        use crate::combat::effects::{EffectDefinition, PresentationIdentity};
+        use crate::combat::pause::{PauseAction, PauseButton, PauseState};
+        use crate::combat::systems::{CombatEffects, CombatTurn};
+        use bevy::input_focus::InputFocus;
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        let definition = EffectDefinition {
+            curable: true,
+            presentation: PresentationIdentity {
+                label: "Avânt pentru confruntări extraordinare cu adversari numeroși, fără pierderea duratei: un nume de efect intenționat foarte lung pentru verificarea înfășurării textului și a accesului la întreaga descriere, chiar și atunci când mai multe instanțe sunt stivuite.",
+                pictogram: "buff",
+            },
+            ..FIGHT_BUFF
+        };
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<CombatEffects>()
+                .0
+                .apply(definition, CombatSide::Enemy, CombatSide::Enemy)
+                .unwrap();
+        }
+        let owner = app.world().resource::<CombatEffects>().0.clone();
+        let rng = app.world().resource::<CombatRng>().0.get_word_pos();
+        let turn = *app.world().resource::<CombatTurn>();
+        app.update();
+        app.update();
+        let row = app
+            .world_mut()
+            .query::<(Entity, &EffectSummaryRow)>()
+            .iter(app.world())
+            .find(|(_, row)| {
+                row.placement == SummaryPlacement::Desktop && row.side == CombatSide::Enemy
+            })
+            .unwrap()
+            .0;
+        let column = app.world().get::<ChildOf>(row).unwrap().parent();
+        assert_eq!(
+            app.world().get::<Node>(column).unwrap().max_height,
+            Val::Vh(20.0)
+        );
+        assert_eq!(
+            app.world().get::<Node>(column).unwrap().flex_basis,
+            Val::Auto,
+            "desktop status column needs intrinsic height, unlike two-column phone widths"
+        );
+        assert!(
+            app.world()
+                .get::<crate::ui_widgets::Scrollable>(column)
+                .is_some()
+        );
+        // Headless input/transition proof supplies known post-layout overflow;
+        // real desktop/phone rectangle/glyph proof belongs to CI's renderer.
+        app.world_mut().entity_mut(column).insert(ComputedNode {
+            size: Vec2::new(216.0, 160.0),
+            content_size: Vec2::new(216.0, 600.0),
+            inverse_scale_factor: 1.0,
+            ..default()
+        });
+        app.update();
+        assert!(
+            app.world_mut()
+                .query::<&PhoneEffectStrip>()
+                .single(app.world())
+                .unwrap()
+                .needs_pause_details()
+        );
+        let pause = app
+            .world_mut()
+            .query_filtered::<Entity, With<PauseButton>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .entity_mut(pause)
+            .insert(Interaction::Pressed);
+        app.update();
+        app.world_mut().entity_mut(pause).insert(Interaction::None);
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<PauseState>>().get(),
+            PauseState::Paused
+        );
+        let rows: Vec<_> = app
+            .world_mut()
+            .query::<(Entity, &EffectSummaryRow)>()
+            .iter(app.world())
+            .filter(|(_, row)| row.placement == SummaryPlacement::Pause)
+            .map(|(entity, _)| entity)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            app.world_mut()
+                .query::<&Text>()
+                .iter(app.world())
+                .filter(|text| text.0.starts_with(definition.presentation.label)
+                    && text.0.ends_with("3 acțiuni"))
+                .count()
+                >= 2
+        );
+        let focused = rows[0];
+        let pause_column = app.world().get::<ChildOf>(focused).unwrap().parent();
+        let mut pane = pause_column;
+        while app
+            .world()
+            .get::<crate::ui_widgets::Scrollable>(pane)
+            .is_none()
+        {
+            pane = app.world().get::<ChildOf>(pane).unwrap().parent();
+        }
+        app.world_mut().get_mut::<ScrollPosition>(pane).unwrap().0.y = 35.0;
+        app.insert_resource(InputFocus::from_entity(focused));
+        for mobile in [true, false] {
+            app.insert_resource(ViewportInfo {
+                width: if mobile { 390.0 } else { 1280.0 },
+                height: if mobile { 600.0 } else { 800.0 },
+                is_mobile: mobile,
+            });
+            app.update();
+            app.update();
+            assert_eq!(app.world().resource::<InputFocus>().get(), Some(focused));
+            assert_eq!(app.world().get::<ScrollPosition>(pane).unwrap().0.y, 35.0);
+            assert!(app.world().get::<Button>(focused).is_none());
+            assert!(app.world().get::<PauseAction>(focused).is_none());
+            assert_eq!(app.world().resource::<CombatEffects>().0, owner);
+            assert_eq!(app.world().resource::<CombatRng>().0.get_word_pos(), rng);
+            assert_eq!(*app.world().resource::<CombatTurn>(), turn);
+        }
+    }
+
+    #[test]
+    fn breakpoint_cleanup_clears_removed_palette_descendants_but_keeps_live_hud_descendants() {
+        use bevy::input_focus::InputFocus;
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        let action = app
+            .world_mut()
+            .query_filtered::<Entity, With<ActionButton>>()
+            .iter(app.world())
+            .next()
+            .unwrap();
+        let child = app
+            .world()
+            .get::<Children>(action)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        app.insert_resource(InputFocus::from_entity(child));
+        app.insert_resource(ViewportInfo {
+            width: 390.0,
+            height: 844.0,
+            is_mobile: true,
+        });
+        app.update();
+        app.update();
+        assert!(app.world().get_entity(child).is_err());
+        assert_ne!(app.world().resource::<InputFocus>().get(), Some(child));
+        let pause = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::combat::pause::PauseButton>>()
+            .single(app.world())
+            .unwrap();
+        let live_child = app
+            .world()
+            .get::<Children>(pause)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        app.insert_resource(InputFocus::from_entity(live_child));
+        app.insert_resource(ViewportInfo {
+            width: 1280.0,
+            height: 800.0,
+            is_mobile: false,
+        });
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(live_child));
+        assert!(app.world().get_entity(live_child).is_ok());
+    }
 
     #[test]
     fn entering_fight_spawns_the_full_hud() {

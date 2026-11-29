@@ -64,6 +64,8 @@
 
 use std::time::{Duration, Instant};
 
+mod effects;
+
 use crate::web_smoke::browser::{self, Checkpoint, PageStatus};
 use crate::web_smoke::desktop_fight_freeze;
 use crate::web_smoke::error::SmokeError;
@@ -263,6 +265,7 @@ struct PaletteSnapshot {
     fits: bool,
     phone: Option<PhonePaletteSnapshot>,
     focus: Option<FocusSnapshot>,
+    effects: Option<effects::EffectSnapshot>,
 }
 
 fn read_palette(checkpoint: &Checkpoint) -> Result<Option<PaletteSnapshot>, String> {
@@ -342,6 +345,8 @@ struct Readiness {
     last_screen: Option<String>,
 }
 
+type InitialCapture = (Checkpoint, PageStatus, Vec<u8>, Readiness, Vec<String>);
+
 /// One viewport's pass: cold boot to the menu, drive to a fresh fight, then
 /// exercise real-keyboard focus (order, disabled reason, marker) and, on
 /// phone, category-close recovery through `pressActionCategory`.
@@ -365,7 +370,7 @@ fn run_viewport(
         artifacts::scenario_dir(SCENARIO).join(format!("chrome-profile-{}", viewport.name));
     let _ = std::fs::remove_dir_all(&profile_dir);
 
-    let outcome = (|| -> Result<(PageStatus, Vec<u8>, Readiness, Vec<String>), String> {
+    let outcome = (|| -> Result<InitialCapture, String> {
         // DPR 1 (#198's `browser::launch` takes it explicitly now): focus
         // order/marker facts are DPR-independent, and DPR 1 keeps the
         // captured screenshots byte-comparable with this scenario's own
@@ -439,10 +444,10 @@ fn run_viewport(
             serde_json::json!({"cmd": "setTimePaused", "paused": false}),
         );
 
-        Ok((status, screenshot, readiness, notes))
+        Ok((checkpoint, status, screenshot, readiness, notes))
     })();
 
-    let (status, screenshot, readiness, notes) = match outcome {
+    let (checkpoint, status, screenshot, readiness, notes) = match outcome {
         Ok(quad) => quad,
         Err(message) => {
             let _ = artifacts::write_artifact(&dir, "server.log", server.request_log().join("\n"));
@@ -549,6 +554,24 @@ fn run_viewport(
         }
     }
 
+    // Only now extend this same fresh session. The initial normal screenshot,
+    // assertions and baseline handling above are unchanged and already complete.
+    // New fixture PNGs are mandatory artifacts, never automatically baselines.
+    if let Err(message) = effects::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "effect-fixture-failure.png", png);
+        }
+        if let Ok(Some(raw)) =
+            checkpoint.eval_string(&format!("localStorage.getItem('{REVIEW_PALETTE_KEY}')"))
+        {
+            let _ = artifacts::write_artifact(&dir, "effect-fixture-facts.json", raw);
+        }
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] effect fixture"),
+            message,
+            dir,
+        ));
+    }
     Ok(())
 }
 

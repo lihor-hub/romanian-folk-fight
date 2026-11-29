@@ -68,7 +68,7 @@ use super::actions::{
 use super::engine::CombatAction;
 use super::hud::{ActionBarRoot, HudScreen};
 use super::position::{CombatSide, DuelPositions};
-use super::systems::{CombatPresentation, CombatTurn, PlayerActionEvent};
+use super::systems::{CombatEffects, CombatPresentation, CombatTurn, PlayerActionEvent};
 
 #[cfg(test)]
 use crate::theme::PANEL_BORDER_INSET;
@@ -843,10 +843,21 @@ type ChangedEnabledButton = (
 /// phone action emits the exact same command a desktop click would (#199).
 pub(super) fn handle_action_buttons(
     interactions: Query<(&Interaction, &ActionButton), ChangedEnabledButton>,
+    effects: Option<Res<CombatEffects>>,
     mut actions: MessageWriter<PlayerActionEvent>,
 ) {
+    let Some(effects) = effects else {
+        return;
+    };
     for (interaction, button) in &interactions {
-        if *interaction == Interaction::Pressed {
+        // A marker/descriptor can be one frame old. Never trust it to bypass
+        // a restriction that became active since this button was rendered.
+        if *interaction == Interaction::Pressed
+            && button
+                .intent
+                .effect_restriction(&effects.0, CombatSide::Player)
+                .is_none()
+        {
             actions.write(PlayerActionEvent(button.intent));
         }
     }
@@ -943,9 +954,9 @@ type EnemyStats<'w, 's> =
 #[allow(clippy::too_many_arguments)]
 fn live_descriptors(
     turn: Option<&CombatTurn>,
-    separation: f32,
-    player_wall_pinned: bool,
+    positions: &DuelPositions,
     presentation_busy: bool,
+    effects: Option<&CombatEffects>,
     player: &PlayerStats,
     enemy: &EnemyStats,
     extra: &ExtraDescriptors,
@@ -959,12 +970,13 @@ fn live_descriptors(
         turn: turn
             .copied()
             .unwrap_or_else(|| DescriptorContext::spawn_placeholder().turn),
-        separation,
-        player_wall_pinned,
+        separation: positions.separation(),
+        player_wall_pinned: positions.is_wall_pinned(CombatSide::Player),
         player_stamina,
         player_attributes,
         enemy_attributes,
         presentation_busy,
+        effects: effects.map(|effects| &effects.0),
     };
     let mut descriptors = generate_action_descriptors(&ctx);
     descriptors.extend(extra.0.iter().cloned());
@@ -997,6 +1009,7 @@ pub(super) fn update_action_buttons(
     mut commands: Commands,
     turn: Option<Res<CombatTurn>>,
     positions: Res<DuelPositions>,
+    effects: Option<Res<CombatEffects>>,
     presentation: Option<Res<CombatPresentation>>,
     extra: Res<ExtraDescriptors>,
     player: PlayerStats,
@@ -1007,15 +1020,15 @@ pub(super) fn update_action_buttons(
     glyph_tiles: Query<(), With<ActionGlyph>>,
     child_children: Query<&Children>,
 ) {
-    let has_turn = turn.is_some();
+    let has_turn = turn.is_some() && effects.is_some();
     let presentation_busy = presentation
         .as_deref()
         .is_some_and(CombatPresentation::is_busy);
     let descriptors = live_descriptors(
         turn.as_deref(),
-        positions.separation(),
-        positions.is_wall_pinned(CombatSide::Player),
+        &positions,
         presentation_busy,
+        effects.as_deref(),
         &player,
         &enemy,
         &extra,
@@ -1135,6 +1148,7 @@ pub(super) fn pulse_distance_chip_on_reach_hover(
     accessibility: Option<Res<AccessibilityPreferences>>,
     turn: Option<Res<CombatTurn>>,
     positions: Res<DuelPositions>,
+    effects: Option<Res<CombatEffects>>,
     presentation: Option<Res<CombatPresentation>>,
     extra: Res<ExtraDescriptors>,
     player: PlayerStats,
@@ -1153,9 +1167,9 @@ pub(super) fn pulse_distance_chip_on_reach_hover(
             .is_some_and(CombatPresentation::is_busy);
         live_descriptors(
             turn.as_deref(),
-            positions.separation(),
-            positions.is_wall_pinned(CombatSide::Player),
+            &positions,
             presentation_busy,
+            effects.as_deref(),
             &player,
             &enemy,
             &extra,
@@ -1217,6 +1231,7 @@ pub(super) fn sync_phone_open_category(
     icons: Res<ActionPictograms>,
     turn: Option<Res<CombatTurn>>,
     positions: Res<DuelPositions>,
+    effects: Option<Res<CombatEffects>>,
     presentation: Option<Res<CombatPresentation>>,
     extra: Res<ExtraDescriptors>,
     player: PlayerStats,
@@ -1251,15 +1266,15 @@ pub(super) fn sync_phone_open_category(
         return;
     };
 
-    let has_turn = turn.is_some();
+    let has_turn = turn.is_some() && effects.is_some();
     let presentation_busy = presentation
         .as_deref()
         .is_some_and(CombatPresentation::is_busy);
     let descriptors = live_descriptors(
         turn.as_deref(),
-        positions.separation(),
-        positions.is_wall_pinned(CombatSide::Player),
+        &positions,
         presentation_busy,
+        effects.as_deref(),
         &player,
         &enemy,
         &extra,
@@ -1310,6 +1325,7 @@ pub(super) fn rebuild_action_bar_on_breakpoint_change(
     mut input_focus: ResMut<InputFocus>,
     hud_root: Query<Entity, With<HudScreen>>,
     action_bar: Query<Entity, With<ActionBarRoot>>,
+    parents: Query<&ChildOf>,
     mut last_is_mobile: Local<Option<bool>>,
 ) {
     let Ok(hud_root) = hud_root.single() else {
@@ -1332,10 +1348,26 @@ pub(super) fn rebuild_action_bar_on_breakpoint_change(
     }
     *last_is_mobile = Some(viewport.is_mobile);
     if let Ok(old_bar) = action_bar.single() {
+        // Only the replaced subtree loses focus. A live pause/settings/HUD
+        // control must survive a background breakpoint rebuild. Walk parents
+        // too: focus may name a control's descendant, not just its Button.
+        let removed_focus = input_focus.get().is_some_and(|mut focused| {
+            loop {
+                if focused == old_bar {
+                    return true;
+                }
+                let Ok(parent) = parents.get(focused) else {
+                    return false;
+                };
+                focused = parent.parent();
+            }
+        });
+        if removed_focus {
+            input_focus.clear();
+        }
         commands.entity(old_bar).despawn();
     }
     *phone_state = PhonePaletteState::default();
-    input_focus.clear();
     commands.entity(hud_root).with_children(|parent| {
         spawn_action_bar(
             parent,
@@ -1591,6 +1623,122 @@ mod tests {
     }
 
     // --- headless screen behavior (moved from the pre-#189 hud.rs) ---
+
+    #[test]
+    fn stale_desktop_and_phone_buttons_revalidate_effects_before_emission() {
+        use crate::combat::actions::{
+            EFFECT_MOVEMENT_DISABLED_REASON, EFFECT_STRIKES_DISABLED_REASON,
+        };
+        use crate::combat::effect_adapters::fixtures::FIGHT_DEBUFF;
+        use crate::combat::effects::{ActionRestriction, EffectDefinition, EffectId, GUARD};
+        use crate::combat::systems::{CombatLogEvent, EffectLifecycleEvent};
+        for mobile in [false, true] {
+            for (restriction, category, action, reason) in [
+                (
+                    ActionRestriction::Movement,
+                    ActionCategory::Movement,
+                    CombatAction::StepBack,
+                    EFFECT_MOVEMENT_DISABLED_REASON,
+                ),
+                (
+                    ActionRestriction::Strikes,
+                    ActionCategory::Strikes,
+                    CombatAction::QuickStrike,
+                    EFFECT_STRIKES_DISABLED_REASON,
+                ),
+            ] {
+                let mut app = if mobile {
+                    mobile_test_app()
+                } else {
+                    test_app()
+                };
+                app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    Duration::ZERO,
+                ));
+                if mobile {
+                    let category_button = find_category_button(&mut app, category);
+                    press_button(&mut app, category_button);
+                }
+                let button = find_button_by_action(&mut app, action);
+                assert!(
+                    !app.world().entity(button).contains::<DisabledButton>(),
+                    "start with an enabled/stale marker"
+                );
+                {
+                    let mut effects = app.world_mut().resource_mut::<CombatEffects>();
+                    effects
+                        .0
+                        .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                        .unwrap();
+                    effects
+                        .0
+                        .apply(
+                            EffectDefinition {
+                                id: EffectId("fixture-stale-button-lock"),
+                                restrictions: match restriction {
+                                    ActionRestriction::Movement => &[ActionRestriction::Movement],
+                                    ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                                },
+                                ..FIGHT_DEBUFF
+                            },
+                            CombatSide::Enemy,
+                            CombatSide::Player,
+                        )
+                        .unwrap();
+                }
+                app.world_mut()
+                    .resource_mut::<Messages<PlayerActionEvent>>()
+                    .clear();
+                app.world_mut()
+                    .resource_mut::<Messages<CombatLogEvent>>()
+                    .clear();
+                app.world_mut()
+                    .resource_mut::<Messages<EffectLifecycleEvent>>()
+                    .clear();
+                let pools_before = (player_pools(&mut app), enemy_pools(&mut app));
+                let turn_before = turn(&app);
+                let positions_before = *app.world().resource::<DuelPositions>();
+                let effects_before = app.world().resource::<CombatEffects>().0.clone();
+                let rng_before = app.world().resource::<CombatRng>().0.get_word_pos();
+                let presentation_before =
+                    format!("{:?}", app.world().resource::<CombatPresentation>());
+                press_button(&mut app, button);
+                assert!(
+                    app.world()
+                        .resource::<Messages<PlayerActionEvent>>()
+                        .is_empty(),
+                    "{mobile}/{action:?}: stale enabled widget must not emit"
+                );
+                assert!(app.world().entity(button).contains::<DisabledButton>());
+                assert_eq!(find_cost_or_reason_text(&mut app, button), reason);
+                assert_eq!(
+                    (player_pools(&mut app), enemy_pools(&mut app)),
+                    pools_before
+                );
+                assert_eq!(turn(&app), turn_before);
+                assert_eq!(*app.world().resource::<DuelPositions>(), positions_before);
+                assert_eq!(app.world().resource::<CombatEffects>().0, effects_before);
+                assert_eq!(
+                    app.world().resource::<CombatRng>().0.get_word_pos(),
+                    rng_before
+                );
+                assert_eq!(
+                    format!("{:?}", app.world().resource::<CombatPresentation>()),
+                    presentation_before
+                );
+                assert!(
+                    app.world()
+                        .resource::<Messages<CombatLogEvent>>()
+                        .is_empty()
+                );
+                assert!(
+                    app.world()
+                        .resource::<Messages<EffectLifecycleEvent>>()
+                        .is_empty()
+                );
+            }
+        }
+    }
 
     #[test]
     fn entering_fight_spawns_all_eight_action_buttons() {

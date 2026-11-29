@@ -9,12 +9,13 @@
 
 use bevy::prelude::*;
 
-use crate::core::{GameState, LetterboxRect, UiFont, despawn_screen};
+use crate::core::{GameState, LetterboxRect, UiFont, ViewportInfo, despawn_screen};
 use crate::flow::FlowIntent;
 use crate::menu::DisabledButton;
 use crate::save::SaveStore;
 use crate::settings::SettingsOpen;
 use crate::theme::{BUTTON_NORMAL, ButtonStyle, CREAM, PanelTexture, SCRIM, panel_bundle};
+use crate::ui_widgets::Scrollable;
 use crate::ui_widgets::focus::{
     FocusNavigationSet, Focusable, InputFocus, PendingAutofocus, TabGroup, TabIndex, TabNavigation,
     autofocus_first_in_group,
@@ -39,6 +40,41 @@ pub(super) struct PauseOverlay;
 /// `TabGroup::modal()` root #216's [`autofocus_pause_overlay`] targets.
 #[derive(Component)]
 struct PausePanel;
+
+/// Only UI decoration/restoration state. The underlying live controls survive
+/// both wrapping and unwrapping; no effect state or timer is copied here.
+#[derive(Component)]
+struct EffectDetailsScroll {
+    wrapper: Entity,
+    children: Vec<Entity>,
+    max_height: Val,
+    overflow: Overflow,
+    scroll: Vec2,
+    was_scrollable: bool,
+}
+type EffectPausePanels<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Node,
+        &'static Children,
+        &'static mut ScrollPosition,
+        Option<&'static EffectDetailsScroll>,
+        Has<Scrollable>,
+    ),
+    With<PausePanel>,
+>;
+
+type EffectFocusControls<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Has<super::effect_ui::EffectSummaryRow>,
+        Option<&'static PauseAction>,
+    ),
+    Or<(With<super::effect_ui::EffectSummaryRow>, With<PauseAction>)>,
+>;
 
 /// The small ⏸ button top-center of the combat HUD.
 #[derive(Component)]
@@ -73,7 +109,7 @@ impl Plugin for PausePlugin {
         app.add_sub_state::<PauseState>()
             .add_systems(
                 OnEnter(PauseState::Paused),
-                (spawn_overlay, autofocus_pause_overlay).chain(),
+                (spawn_overlay, spawn_effect_details, autofocus_pause_overlay).chain(),
             )
             .add_systems(OnExit(PauseState::Paused), despawn_screen::<PauseOverlay>)
             .add_systems(
@@ -95,6 +131,10 @@ impl Plugin for PausePlugin {
                         .after(FocusNavigationSet),
                     update_button_backgrounds,
                     resize_pause_overlay,
+                    spawn_effect_details
+                        .after(resize_pause_overlay)
+                        .after(super::effect_ui::EffectSummarySync)
+                        .run_if(in_state(PauseState::Paused)),
                 )
                     .run_if(in_state(GameState::Fight)),
             );
@@ -246,14 +286,110 @@ fn spawn_overlay(
     ));
 }
 
+/// The phone strip's explicit fallback reuses this existing modal/scroll/focus
+/// path. No extra overlay or gameplay clock; no-effect pause trees are unchanged.
+fn spawn_effect_details(
+    mut commands: Commands,
+    viewport: Res<ViewportInfo>,
+    strips: Query<&super::effect_ui::PhoneEffectStrip>,
+    mut panels: EffectPausePanels,
+    controls: EffectFocusControls,
+    mut focus: ResMut<InputFocus>,
+    entities: Query<Entity>,
+) {
+    let needed = strips
+        .iter()
+        .any(super::effect_ui::PhoneEffectStrip::needs_pause_details);
+    for (panel, mut node, children, mut scroll, decoration, was_scrollable) in &mut panels {
+        if let Some(saved) = decoration {
+            // A changed owner may have rebuilt a focused read-only row before
+            // this hook. Repair stale focus too, without stealing live settings
+            // focus. Geometry-only resizing keeps the same row/entity intact.
+            if focus.get().is_some_and(|entity| {
+                !entities.contains(entity)
+                    || (!needed && controls.get(entity).is_ok_and(|(row, _)| row))
+            }) {
+                if let Some(resume) = saved.children.iter().find(|entity| {
+                    controls.get(**entity).is_ok_and(|(_, action)| {
+                        action.is_some_and(|action| matches!(action, PauseAction::Resume))
+                    })
+                }) {
+                    *focus = InputFocus::from_entity(*resume);
+                } else {
+                    focus.clear();
+                }
+            }
+            if needed {
+                continue;
+            }
+            // Restore live title/buttons in their exact original order before
+            // despawning only the new wrapper/details; never recreate controls.
+            for child in &saved.children {
+                commands.entity(*child).insert(ChildOf(panel));
+            }
+            node.max_height = saved.max_height;
+            node.overflow = saved.overflow;
+            scroll.0 = saved.scroll;
+            if !saved.was_scrollable {
+                commands.entity(panel).remove::<Scrollable>();
+            }
+            commands.entity(panel).remove::<EffectDetailsScroll>();
+            commands.entity(saved.wrapper).despawn();
+            continue;
+        }
+        if !needed {
+            continue;
+        }
+        let original: Vec<_> = children.iter().collect();
+        let wrapper = commands
+            .spawn((
+                Node {
+                    width: Val::Auto,
+                    flex_direction: FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    row_gap: node.row_gap,
+                    align_items: node.align_items,
+                    ..default()
+                },
+                ChildOf(panel),
+            ))
+            .id();
+        for child in &original {
+            commands.entity(*child).insert(ChildOf(wrapper));
+        }
+        commands.entity(wrapper).with_children(|parent| {
+            parent.spawn(super::effect_ui::pause_details());
+        });
+        commands.entity(panel).insert((
+            Scrollable,
+            EffectDetailsScroll {
+                wrapper,
+                children: original,
+                max_height: node.max_height,
+                overflow: node.overflow,
+                scroll: scroll.0,
+                was_scrollable,
+            },
+        ));
+        node.max_height = effect_pause_cap(&viewport);
+        node.overflow = Overflow::scroll_y();
+    }
+}
+
+fn effect_pause_cap(viewport: &ViewportInfo) -> Val {
+    Val::Px((viewport.height - 2.0 * super::effect_ui::GAP).max(0.0))
+}
+
 /// Re-fits the pause overlay to [`LetterboxRect`] whenever it changes (a
 /// window resize while paused) — the pause counterpart of the combat HUD's
 /// own resize handling (#125).
 fn resize_pause_overlay(
     letterbox: Res<LetterboxRect>,
+    viewport: Res<ViewportInfo>,
     mut overlays: Query<&mut Node, With<PauseOverlay>>,
+    mut bounded_panels: Query<&mut Node, (With<EffectDetailsScroll>, Without<PauseOverlay>)>,
 ) {
-    if !letterbox.is_changed() {
+    if !letterbox.is_changed() && !viewport.is_changed() {
         return;
     }
     for mut node in &mut overlays {
@@ -261,6 +397,9 @@ fn resize_pause_overlay(
         node.top = Val::Px(letterbox.position.y);
         node.width = Val::Px(letterbox.size.x);
         node.height = Val::Px(letterbox.size.y);
+    }
+    for mut node in &mut bounded_panels {
+        node.max_height = effect_pause_cap(&viewport);
     }
 }
 
@@ -453,6 +592,340 @@ mod tests {
     /// #216: opening the pause overlay must focus its first control
     /// (**Continuă lupta**) immediately -- see `autofocus_pause_overlay`'s
     /// doc comment.
+    #[test]
+    fn effect_fallback_uses_real_pause_control_readonly_rows_scroll_and_settings_recovery() {
+        use crate::combat::effect_adapters::fixtures::{FIGHT_BUFF, FIGHT_DEBUFF};
+        use crate::combat::effect_ui::{EffectSummaryRow, PhoneEffectStrip, SummaryPlacement};
+        use crate::combat::effects::GUARD;
+        use crate::combat::hud::ActionBarRoot;
+        use crate::combat::systems::CombatEffects;
+        use crate::core::ViewportInfo;
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ));
+        app.init_resource::<crate::audio::AudioSettings>();
+        app.insert_resource(crate::settings::SettingsStore::with_backend(
+            crate::save::MemoryBackend(Default::default()),
+        ));
+        app.add_plugins(crate::settings::SettingsPlugin);
+        app.insert_resource(ViewportInfo {
+            width: 390.0,
+            height: 600.0,
+            is_mobile: true,
+        });
+        app.update();
+        app.update(); // finish the existing phone palette rebuild
+        let stage = *app.world().resource::<LetterboxRect>();
+        let palette = app
+            .world_mut()
+            .query_filtered::<Entity, With<ActionBarRoot>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().entity_mut(palette).insert((
+            ComputedNode {
+                size: Vec2::new(374.0, 100.0),
+                inverse_scale_factor: 1.0,
+                ..default()
+            },
+            UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                195.0,
+                stage.position.y + stage.size.y + 70.0,
+            ))),
+        ));
+        {
+            let mut effects = app.world_mut().resource_mut::<CombatEffects>();
+            effects
+                .0
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            effects
+                .0
+                .apply(FIGHT_DEBUFF, CombatSide::Enemy, CombatSide::Player)
+                .unwrap();
+            effects
+                .0
+                .apply(FIGHT_BUFF, CombatSide::Enemy, CombatSide::Enemy)
+                .unwrap();
+        }
+        app.update();
+        app.update();
+        assert!(
+            app.world_mut()
+                .query::<&PhoneEffectStrip>()
+                .single(app.world())
+                .unwrap()
+                .needs_pause_details()
+        );
+        assert!(
+            app.world_mut()
+                .query::<&Text>()
+                .iter(app.world())
+                .any(|text| text.0 == "Pauză\nEfecte"),
+            "the still-pausing control preserves its meaning"
+        );
+        let owner = app.world().resource::<CombatEffects>().0.clone();
+        let rng = app.world().resource::<CombatRng>().0.get_word_pos();
+        let combat = combat_snapshot(&mut app);
+        let pause = app
+            .world_mut()
+            .query_filtered::<Entity, With<PauseButton>>()
+            .single(app.world())
+            .unwrap();
+        click(&mut app, pause);
+        assert_eq!(pause_state(&app), PauseState::Paused);
+        let resume = find_overlay_button(&mut app, "Continuă lupta");
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(resume));
+        let rows: Vec<Entity> = app
+            .world_mut()
+            .query::<(Entity, &EffectSummaryRow)>()
+            .iter(app.world())
+            .filter(|(_, row)| row.placement == SummaryPlacement::Pause)
+            .map(|(entity, _)| entity)
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(app.world().get::<Button>(*row).is_none());
+            assert!(app.world().get::<PauseAction>(*row).is_none());
+        }
+        let texts: Vec<String> = app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .map(|text| text.0.clone())
+            .collect();
+        for expected in [
+            "Tu",
+            "Adversar",
+            "Apărare · 1 acțiune",
+            "Imobilizat · 3 acțiuni",
+            "Avânt · 3 acțiuni",
+        ] {
+            assert!(texts.iter().any(|text| text == expected));
+        }
+        app.world_mut()
+            .resource_mut::<Messages<PlayerActionEvent>>()
+            .clear();
+        app.insert_resource(InputFocus::from_entity(rows[0]));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: -3.0,
+            phase: bevy::input::touch::TouchPhase::Moved,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert_eq!(
+            pause_state(&app),
+            PauseState::Paused,
+            "read-only activation/scroll cannot dispatch PauseAction"
+        );
+        assert_eq!(
+            app.world().resource::<Messages<PlayerActionEvent>>().len(),
+            0
+        );
+        let settings = find_overlay_button(&mut app, "Setări");
+        app.insert_resource(InputFocus::from_entity(settings));
+        click(&mut app, settings);
+        assert!(app.world().contains_resource::<SettingsOpen>());
+        assert_eq!(pause_state(&app), PauseState::Paused);
+        press_esc(&mut app); // real SettingsPlugin consumes this edge before pause
+        assert!(!app.world().contains_resource::<SettingsOpen>());
+        assert_eq!(pause_state(&app), PauseState::Paused);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(resume));
+        click(&mut app, resume);
+        assert_eq!(pause_state(&app), PauseState::Running);
+        assert_eq!(overlay_count(&mut app), 0);
+        assert_eq!(app.world().resource::<CombatEffects>().0, owner);
+        assert_eq!(app.world().resource::<CombatRng>().0.get_word_pos(), rng);
+        assert_eq!(combat_snapshot(&mut app), combat);
+    }
+
+    #[test]
+    fn fallback_wraps_once_restores_live_controls_and_survives_resize_settings_and_cure() {
+        use crate::combat::effect_adapters::fixtures::FIGHT_BUFF;
+        use crate::combat::effect_ui::{EffectSummaryRow, SummaryPlacement};
+        use crate::combat::effects::EffectDefinition;
+        use crate::combat::systems::CombatEffects;
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ));
+        app.init_resource::<crate::audio::AudioSettings>();
+        app.insert_resource(crate::settings::SettingsStore::with_backend(
+            crate::save::MemoryBackend(Default::default()),
+        ));
+        app.add_plugins(crate::settings::SettingsPlugin);
+        press_esc(&mut app);
+        let panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<PausePanel>>()
+            .single(app.world())
+            .unwrap();
+        let original_node = app.world().get::<Node>(panel).unwrap().clone();
+        let original_children: Vec<_> =
+            app.world().get::<Children>(panel).unwrap().iter().collect();
+        assert_eq!(
+            original_children.len(),
+            4,
+            "no-effect pause tree is exactly title plus original three controls"
+        );
+        assert!(app.world().get::<EffectDetailsScroll>(panel).is_none());
+        assert!(app.world().get::<Scrollable>(panel).is_none());
+        let resume = find_overlay_button(&mut app, "Continuă lupta");
+        let settings = find_overlay_button(&mut app, "Setări");
+        let combat = combat_snapshot(&mut app);
+        let rng = app.world().resource::<CombatRng>().0.get_word_pos();
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .apply(
+                EffectDefinition {
+                    curable: true,
+                    ..FIGHT_BUFF
+                },
+                CombatSide::Enemy,
+                CombatSide::Enemy,
+            )
+            .unwrap();
+        let owner = app.world().resource::<CombatEffects>().0.clone();
+        app.update();
+        app.update();
+        app.update();
+        let wrapper = app
+            .world()
+            .get::<EffectDetailsScroll>(panel)
+            .unwrap()
+            .wrapper;
+        for child in &original_children {
+            assert_eq!(
+                app.world().get::<ChildOf>(*child).unwrap().parent(),
+                wrapper
+            );
+        }
+        for button in [
+            resume,
+            settings,
+            find_overlay_button(&mut app, "Abandonează"),
+        ] {
+            assert_eq!(
+                app.world().get::<Node>(button).unwrap().height,
+                Val::Px(56.0)
+            );
+        }
+        let row = app
+            .world_mut()
+            .query::<(Entity, &EffectSummaryRow)>()
+            .iter(app.world())
+            .find(|(_, row)| row.placement == SummaryPlacement::Pause)
+            .unwrap()
+            .0;
+        let mut ancestor = row;
+        let mut scrollers = 0;
+        while let Some(parent) = app.world().get::<ChildOf>(ancestor) {
+            ancestor = parent.parent();
+            scrollers += usize::from(app.world().get::<Scrollable>(ancestor).is_some());
+        }
+        assert_eq!(
+            scrollers, 1,
+            "one modal scroll root, no nested list scroller"
+        );
+        app.insert_resource(InputFocus::from_entity(row));
+        app.world_mut()
+            .get_mut::<ScrollPosition>(panel)
+            .unwrap()
+            .0
+            .y = 35.0;
+        app.insert_resource(ViewportInfo {
+            width: 390.0,
+            height: 360.0,
+            is_mobile: true,
+        });
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<EffectDetailsScroll>(panel)
+                .unwrap()
+                .wrapper,
+            wrapper
+        );
+        assert_eq!(
+            app.world().get::<Node>(panel).unwrap().max_height,
+            Val::Px(344.0)
+        );
+        assert_eq!(app.world().get::<ScrollPosition>(panel).unwrap().0.y, 35.0);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(row));
+        assert_eq!(app.world().resource::<CombatEffects>().0, owner);
+        app.insert_resource(InputFocus::from_entity(settings));
+        click(&mut app, settings);
+        assert!(app.world().contains_resource::<SettingsOpen>());
+        press_esc(&mut app);
+        assert!(!app.world().contains_resource::<SettingsOpen>());
+        assert_eq!(pause_state(&app), PauseState::Paused);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(resume));
+        app.insert_resource(InputFocus::from_entity(row));
+        // Explicit test setup simulates lifecycle removal; UI never cures/ticks.
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .cure(CombatSide::Enemy, FIGHT_BUFF.id)
+            .unwrap();
+        let cured = app.world().resource::<CombatEffects>().0.clone();
+        app.update();
+        app.update();
+        app.update();
+        assert!(app.world().get::<EffectDetailsScroll>(panel).is_none());
+        assert!(app.world().get::<Scrollable>(panel).is_none());
+        assert!(app.world().get_entity(wrapper).is_err());
+        assert_eq!(
+            app.world()
+                .get::<Children>(panel)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            original_children
+        );
+        assert_eq!(app.world().get::<Node>(panel).unwrap(), &original_node);
+        assert_eq!(
+            app.world().get::<ScrollPosition>(panel).unwrap().0,
+            Vec2::ZERO
+        );
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(resume));
+        for child in &original_children {
+            assert_eq!(app.world().get::<ChildOf>(*child).unwrap().parent(), panel);
+        }
+        assert_eq!(app.world().resource::<CombatEffects>().0, cured);
+        assert_eq!(app.world().resource::<CombatRng>().0.get_word_pos(), rng);
+        assert_eq!(combat_snapshot(&mut app), combat);
+        click(&mut app, resume);
+        assert_eq!(pause_state(&app), PauseState::Running);
+        assert_eq!(overlay_count(&mut app), 0);
+    }
+
+    #[test]
+    fn effect_pause_cap_never_goes_negative_on_extreme_short_viewports() {
+        for height in [0.0, 1.0, 10.0, 16.0, 360.0] {
+            let Val::Px(cap) = effect_pause_cap(&ViewportInfo {
+                width: 390.0,
+                height,
+                is_mobile: true,
+            }) else {
+                panic!("pixel cap")
+            };
+            assert!(cap.is_finite() && cap >= 0.0);
+            assert_eq!(cap, (height - 16.0).max(0.0));
+        }
+    }
+
     #[test]
     fn opening_the_pause_overlay_autofocuses_resume() {
         let mut app = test_app();
