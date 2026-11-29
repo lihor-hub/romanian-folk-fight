@@ -462,6 +462,31 @@ fn free_phone_band(stage: Rect, window: Rect, palette: Rect) -> Option<Rect> {
     (max.x > min.x && max.y - min.y >= MIN_BAND_HEIGHT).then_some(Rect { min, max })
 }
 
+type EffectScrollMetrics<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ComputedNode,
+        Option<&'static SummaryColumn>,
+        Has<PhoneScroll>,
+    ),
+    Or<(With<SummaryColumn>, With<PhoneScroll>)>,
+>;
+type EffectAccessControls<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Node,
+        &'static mut Text,
+        &'static mut TextFont,
+        Has<PauseEffectAccessLabel>,
+    ),
+    (
+        Or<(With<PauseEffectAccessLabel>, With<OverflowCue>)>,
+        Without<PhoneEffectStrip>,
+    ),
+>;
+
 // Read after layout, before inherited visibility propagates: a pending resize
 // cannot draw a stale strip over the arena/palette. Style changes settle on the
 // next layout; unavailable metrics do not flap a previously-known access hint.
@@ -477,22 +502,8 @@ fn place_phone_strip(
         &UiGlobalTransform,
         &ComputedNode,
     )>,
-    scroll: Query<
-        (&ComputedNode, Option<&SummaryColumn>, Has<PhoneScroll>),
-        Or<(With<SummaryColumn>, With<PhoneScroll>)>,
-    >,
-    mut controls: Query<
-        (
-            &mut Node,
-            &mut Text,
-            &mut TextFont,
-            Has<PauseEffectAccessLabel>,
-        ),
-        (
-            Or<(With<PauseEffectAccessLabel>, With<OverflowCue>)>,
-            Without<PhoneEffectStrip>,
-        ),
-    >,
+    scroll: EffectScrollMetrics,
+    mut controls: EffectAccessControls,
 ) {
     let Ok((mut state, mut node, mut visibility, transform, computed)) = strips.single_mut() else {
         return;

@@ -66,6 +66,16 @@ type EffectPausePanels<'w, 's> = Query<
     With<PausePanel>,
 >;
 
+type EffectFocusControls<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Has<super::effect_ui::EffectSummaryRow>,
+        Option<&'static PauseAction>,
+    ),
+    Or<(With<super::effect_ui::EffectSummaryRow>, With<PauseAction>)>,
+>;
+
 /// The small ⏸ button top-center of the combat HUD.
 #[derive(Component)]
 pub(super) struct PauseButton;
@@ -283,13 +293,7 @@ fn spawn_effect_details(
     viewport: Res<ViewportInfo>,
     strips: Query<&super::effect_ui::PhoneEffectStrip>,
     mut panels: EffectPausePanels,
-    controls: Query<
-        (
-            Has<super::effect_ui::EffectSummaryRow>,
-            Option<&PauseAction>,
-        ),
-        Or<(With<super::effect_ui::EffectSummaryRow>, With<PauseAction>)>,
-    >,
+    controls: EffectFocusControls,
     mut focus: ResMut<InputFocus>,
     entities: Query<Entity>,
 ) {
