@@ -176,12 +176,12 @@ fn validate(facts: &EffectSnapshot, phone: bool) -> Result<(), String> {
                 "unreadable/unrendered/clipped actual text: {text:?}"
             ));
         }
-        if let Some(instance) = text.instance {
-            if !facts.rows.iter().any(|row| {
+        if let Some(instance) = text.instance
+            && !facts.rows.iter().any(|row| {
                 row.instance == instance && row.side == text.side && row.rect.contains(&text.rect)
-            }) {
-                problems.push(format!("text escapes its owning row: {text:?}"));
-            }
+            })
+        {
+            problems.push(format!("text escapes its owning row: {text:?}"));
         }
     }
     for row in &facts.rows {
