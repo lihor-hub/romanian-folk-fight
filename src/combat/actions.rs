@@ -148,7 +148,7 @@ pub struct ActionDescriptor {
 impl ActionDescriptor {
     /// The line an action button shows under its label while enabled (#124):
     /// the hit chance alongside the cost/restore text for the two strikes —
-    /// e.g. `"75% · -5 stamina"` — or just [`ActionCost::display_text`] for
+    /// e.g. `"75% · -7 stamina"` — or just [`ActionCost::display_text`] for
     /// every action with no hit roll (block, rest, movement), unchanged from
     /// before #124. `action_palette`'s button-rendering/refresh functions
     /// swap in [`Self::disabled_reason`] instead of this line while the
@@ -941,9 +941,9 @@ mod tests {
         assert_eq!(action_label(CombatAction::StepForward), "Pas înainte");
         assert_eq!(action_label(CombatAction::StepBack), "Pas înapoi");
         assert_eq!(action_label(CombatAction::LeapForward), "Salt înainte");
-        assert_eq!(cost_label(CombatAction::QuickStrike), "-5 stamina");
+        assert_eq!(cost_label(CombatAction::QuickStrike), "-7 stamina");
         assert_eq!(cost_label(CombatAction::NormalStrike), "-9 stamina");
-        assert_eq!(cost_label(CombatAction::HeavyStrike), "-15 stamina");
+        assert_eq!(cost_label(CombatAction::HeavyStrike), "-11 stamina");
         assert_eq!(cost_label(CombatAction::Block), "-3 stamina");
         assert_eq!(cost_label(CombatAction::Rest), "+20 stamina");
         assert_eq!(cost_label(CombatAction::StepForward), "poziție");
@@ -1018,18 +1018,18 @@ mod tests {
             (
                 PLAYER_TURN,
                 CLOSE,
-                4,
+                QuickStrike.stamina_cost() - 1,
                 QuickStrike,
                 false,
-                "below the 5 cost",
+                "below the quick cost",
             ),
             (
                 PLAYER_TURN,
                 CLOSE,
-                5,
+                QuickStrike.stamina_cost(),
                 QuickStrike,
                 true,
-                "exactly the 5 cost",
+                "exactly the quick cost",
             ),
             (
                 PLAYER_TURN,
@@ -1066,18 +1066,18 @@ mod tests {
             (
                 PLAYER_TURN,
                 CLOSE,
-                14,
+                HeavyStrike.stamina_cost() - 1,
                 HeavyStrike,
                 false,
-                "below the 15 cost",
+                "below the heavy cost",
             ),
             (
                 PLAYER_TURN,
                 CLOSE,
-                15,
+                HeavyStrike.stamina_cost(),
                 HeavyStrike,
                 true,
-                "exactly the 15 cost",
+                "exactly the heavy cost",
             ),
             (PLAYER_TURN, CLOSE, 0, Block, true, "block never rejects"),
             (PLAYER_TURN, CLOSE, 0, Rest, true, "rest never rejects"),
@@ -1122,6 +1122,40 @@ mod tests {
     }
 
     #[test]
+    fn strike_cost_boundaries_preserve_descriptor_reason_precedence() {
+        for action in [
+            CombatAction::QuickStrike,
+            CombatAction::NormalStrike,
+            CombatAction::HeavyStrike,
+        ] {
+            for offset in [-1, 0, 1] {
+                let stamina = action.stamina_cost() + offset;
+                assert_eq!(
+                    action_disabled_reason(
+                        &PLAYER_TURN,
+                        CLOSE,
+                        false,
+                        stamina,
+                        false,
+                        action,
+                        None
+                    ),
+                    (offset < 0).then(|| format!(
+                        "Stamina insuficientă (nevoie {}).",
+                        action.stamina_cost()
+                    ))
+                );
+                // Existing presentation priority is position before stamina;
+                // the resolver separately retains stamina-before-reach.
+                assert_eq!(
+                    action_disabled_reason(&PLAYER_TURN, FAR, false, stamina, false, action, None),
+                    Some("Prea departe pentru lovitură.".to_owned())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn disabled_reasons_are_specific_and_in_romanian() {
         let cases = [
             (
@@ -1136,7 +1170,7 @@ mod tests {
                 CLOSE,
                 4,
                 CombatAction::QuickStrike,
-                "Stamina insuficientă (nevoie 5).",
+                "Stamina insuficientă (nevoie 7).",
             ),
             (
                 PLAYER_TURN,
@@ -1442,7 +1476,7 @@ mod tests {
             .find(|d| d.intent == CombatAction::QuickStrike)
             .expect("quick strike descriptor exists");
         let expected_quick = quick.hit_chance.expect("quick strike carries a hit chance");
-        assert_eq!(quick.sublabel(), format!("{expected_quick}% · -5 stamina"));
+        assert_eq!(quick.sublabel(), format!("{expected_quick}% · -7 stamina"));
 
         let normal = descriptors
             .iter()
@@ -1461,7 +1495,7 @@ mod tests {
             .find(|d| d.intent == CombatAction::HeavyStrike)
             .expect("heavy strike descriptor exists");
         let expected_heavy = heavy.hit_chance.expect("heavy strike carries a hit chance");
-        assert_eq!(heavy.sublabel(), format!("{expected_heavy}% · -15 stamina"));
+        assert_eq!(heavy.sublabel(), format!("{expected_heavy}% · -11 stamina"));
     }
 
     #[test]

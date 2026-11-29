@@ -2789,10 +2789,21 @@ mod tests {
                 )
                 .unwrap()
                 .combat;
+                println!(
+                    "STRIKE_TURN gold round={} side=Player action={action:?} events={events:?} player={player:?} enemy={enemy:?} rng_word={}",
+                    turn + 1,
+                    rng.get_word_pos()
+                );
                 if events.contains(&CombatEvent::Defeated) {
                     assert_eq!(
                         enemy.hp, 0,
                         "turn {turn}: the player's strike ends the duel"
+                    );
+                    println!(
+                        "STRIKE_SEED gold seed={GOLD_JOURNEY_SEED} rounds={} player_hp={} player_stamina={}",
+                        turn + 1,
+                        player.hp,
+                        player.stamina
                     );
                     return;
                 }
@@ -2817,6 +2828,11 @@ mod tests {
                 )
                 .unwrap()
                 .combat;
+                println!(
+                    "STRIKE_TURN gold round={} side=Enemy action={action:?} events={events:?} player={player:?} enemy={enemy:?} rng_word={}",
+                    turn + 1,
+                    rng.get_word_pos()
+                );
                 assert!(
                     !events.contains(&CombatEvent::Defeated),
                     "turn {turn}: the gold-journey seed must not lose the first duel"

@@ -14,12 +14,13 @@ use super::effects::{
 };
 use super::position::{CombatSide, DuelPositions, leap_distance, step_distance};
 
-/// Stamina cost of [`CombatAction::QuickStrike`].
-pub const QUICK_STRIKE_COST: i32 = 5;
+/// Stamina cost of [`CombatAction::QuickStrike`]. #130 balances the three
+/// tiers' exact level-one, unequipped expected damage per stamina.
+pub const QUICK_STRIKE_COST: i32 = 7;
 /// Stamina cost of [`CombatAction::NormalStrike`].
 pub const NORMAL_STRIKE_COST: i32 = 9;
 /// Stamina cost of [`CombatAction::HeavyStrike`].
-pub const HEAVY_STRIKE_COST: i32 = 15;
+pub const HEAVY_STRIKE_COST: i32 = 11;
 /// Stamina cost of [`CombatAction::Block`].
 pub const BLOCK_COST: i32 = 3;
 /// Stamina restored by [`CombatAction::Rest`], capped at max stamina.
@@ -543,8 +544,136 @@ mod tests {
         rng_where(|r| roll(r) >= HIT_PERCENT_MAX)
     }
 
+    /// #130: exact expectation from actual resolver branches, not a sampled
+    /// win rate or a duplicate implementation of damage/rounding rules.
     #[test]
-    fn quick_strike_hit_deals_base_damage_and_costs_five_stamina() {
+    fn level_one_strike_efficiency_is_within_fifteen_percent() {
+        use crate::creation::HeroPreset;
+
+        let strikes = [
+            (CombatAction::QuickStrike, QUICK_STRIKE_BASE_HIT),
+            (CombatAction::NormalStrike, NORMAL_STRIKE_BASE_HIT),
+            (CombatAction::HeavyStrike, HEAVY_STRIKE_BASE_HIT),
+        ];
+        let mut fixtures = Vec::new();
+        for attacker in HeroPreset::ALL {
+            for defender in HeroPreset::ALL {
+                fixtures.push((
+                    attacker.name(),
+                    defender.name(),
+                    attacker.attributes(),
+                    defender.attributes(),
+                ));
+            }
+        }
+        // Unallocated, not a completed level-one build: the odd base damage
+        // catches integer truncation before crit doubling (3/4/6, not 3/4.5/6).
+        fixtures.push((
+            "unallocated rounding control",
+            "unallocated rounding control",
+            Attributes::default(),
+            Attributes::default(),
+        ));
+        let mut measurements = Vec::new();
+        for (attacker, defender, actor_attrs, target_attrs) in fixtures {
+            let mut numerators = [0i64; 3];
+            let mut costs = [0i64; 3];
+            let mut damage = [0; 3];
+            let mut chances = [0; 3];
+            for (index, (action, base_hit)) in strikes.into_iter().enumerate() {
+                let mut branch_damage = [0; 3];
+                for (branch, mut rng) in [rng_hit_no_crit(), rng_hit_crit(), rng_miss()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut actor = FighterState::new(actor_attrs);
+                    let mut target = FighterState::new(target_attrs);
+                    let initial_actor = actor;
+                    let initial_target = target;
+                    let mut effects = ActiveEffects::default();
+                    let mut positions = DuelPositions::starting();
+                    assert!(positions.in_melee_reach());
+                    let resolution = resolve_action_positioned(
+                        &mut actor,
+                        &mut target,
+                        action,
+                        DuelContext {
+                            positions: &mut positions,
+                            effects: &mut effects,
+                        },
+                        CombatSide::Player,
+                        &mut rng,
+                    )
+                    .unwrap();
+                    let dmg = match resolution.combat.as_slice() {
+                        [CombatEvent::Hit { dmg }] if branch == 0 => *dmg,
+                        [CombatEvent::Crit { dmg }] if branch == 1 => *dmg,
+                        [CombatEvent::Missed] if branch == 2 => 0,
+                        other => panic!(
+                            "{attacker}/{defender}/{action:?}: unexpected branch {branch}: {other:?}"
+                        ),
+                    };
+                    assert_eq!(initial_target.hp - target.hp, dmg);
+                    assert!(target.hp > 0, "fixture must not truncate damage at zero HP");
+                    assert_eq!(actor.hp, initial_actor.hp);
+                    assert_eq!(target.stamina, initial_target.stamina);
+                    assert_eq!(actor.attributes, actor_attrs);
+                    assert_eq!(target.attributes, target_attrs);
+                    assert_eq!(positions, DuelPositions::starting());
+                    assert!(resolution.lifecycle.is_empty());
+                    let spent = initial_actor.stamina - actor.stamina;
+                    assert_eq!(spent, action.stamina_cost());
+                    assert!(spent > 0, "misses also pay the same positive cost");
+                    costs[index] = i64::from(spent);
+                    branch_damage[branch] = dmg;
+                }
+                assert_eq!(branch_damage[1], 2 * branch_damage[0]);
+                assert_eq!(branch_damage[2], 0);
+                let hit = stats::hit_percent(&actor_attrs, &target_attrs, base_hit);
+                let crit = stats::crit_percent(&actor_attrs);
+                // Denominator10000 is common to every tier. Crit is rolled
+                // only after a hit; miss damage is zero but stamina is spent.
+                numerators[index] = i64::from(hit)
+                    * (i64::from(100 - crit) * i64::from(branch_damage[0])
+                        + i64::from(crit) * i64::from(branch_damage[1]));
+                damage[index] = branch_damage[0];
+                chances[index] = hit;
+            }
+            if actor_attrs == HeroPreset::Voinicul.attributes() && target_attrs == actor_attrs {
+                assert_eq!(damage, [6, 9, 12]);
+                assert_eq!(chances, [80, 70, 60]);
+                assert_eq!(numerators, [52_320, 68_670, 78_480]);
+                assert!(costs[0] < costs[1] && costs[1] < costs[2]);
+                assert!(damage[0] < damage[1] && damage[1] < damage[2]);
+                assert!(chances[0] > chances[1] && chances[1] > chances[2]);
+            }
+            println!(
+                "STRIKE_EV {}",
+                serde_json::json!({
+                    "attacker": attacker, "defender": defender,
+                    "hit_damage": damage, "hit_percent": chances,
+                    "crit_percent": stats::crit_percent(&actor_attrs),
+                    "ev_numerators_denominator_10000": numerators, "costs": costs,
+                })
+            );
+            measurements.push((attacker, defender, numerators, costs));
+        }
+        assert_eq!(measurements.len(), 17);
+        for (attacker, defender, numerators, costs) in measurements {
+            for left in 0..3 {
+                for right in 0..3 {
+                    assert!(
+                        100 * numerators[left] * costs[right]
+                            <= 115 * numerators[right] * costs[left],
+                        "{attacker} vs {defender}: max/min EV per stamina must be <=1.15; numerators={numerators:?}, costs={costs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_strike_hit_deals_base_damage_and_costs_seven_stamina() {
         let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
@@ -559,7 +688,7 @@ mod tests {
         .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 6 }]);
         assert_eq!(target.hp, 94, "base_damage(putere 4) = 6");
-        assert_eq!(actor.stamina, 50, "quick strike costs 5");
+        assert_eq!(actor.stamina, 48, "quick strike costs 7");
     }
 
     #[test]
@@ -838,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn heavy_strike_hit_deals_double_damage_and_costs_fifteen_stamina() {
+    fn heavy_strike_hit_deals_double_damage_and_costs_eleven_stamina() {
         let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
@@ -853,7 +982,7 @@ mod tests {
         .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 12 }]);
         assert_eq!(target.hp, 88, "2 * base_damage(putere 4) = 12");
-        assert_eq!(actor.stamina, 40, "heavy strike costs 15");
+        assert_eq!(actor.stamina, 44, "heavy strike costs 11");
     }
 
     #[test]
@@ -872,7 +1001,7 @@ mod tests {
         .combat;
         assert_eq!(events, vec![CombatEvent::Missed]);
         assert_eq!(target, fighter(), "target untouched on a miss");
-        assert_eq!(actor.stamina, 50, "stamina is spent even on a miss");
+        assert_eq!(actor.stamina, 48, "stamina is spent even on a miss");
     }
 
     #[test]
@@ -1125,6 +1254,67 @@ mod tests {
             assert_eq!(events, vec![CombatEvent::OutOfStamina], "{action:?}");
             assert_eq!(actor.stamina, stamina, "no stamina spent for {action:?}");
             assert_eq!(target, fighter(), "target untouched for {action:?}");
+        }
+    }
+
+    /// Cost-boundary fixtures explicitly preserve stamina-before-reach
+    /// precedence; no setup hits or adjusted seeds manufacture exhaustion.
+    #[test]
+    fn strike_cost_boundaries_preserve_resolution_and_rejection_precedence() {
+        for action in [
+            CombatAction::QuickStrike,
+            CombatAction::NormalStrike,
+            CombatAction::HeavyStrike,
+        ] {
+            for offset in [-1, 0, 1] {
+                for in_reach in [false, true] {
+                    let mut actor = fighter();
+                    actor.stamina = action.stamina_cost() + offset;
+                    let before = actor;
+                    let mut target = fighter();
+                    let mut effects = ActiveEffects::default();
+                    let mut positions = if in_reach {
+                        DuelPositions::starting()
+                    } else {
+                        far_positions()
+                    };
+                    let before_positions = positions;
+                    let mut rng = rng_hit_no_crit();
+                    let before_rng = rng.get_word_pos();
+                    let events = resolve_action_positioned(
+                        &mut actor,
+                        &mut target,
+                        action,
+                        DuelContext {
+                            positions: &mut positions,
+                            effects: &mut effects,
+                        },
+                        CombatSide::Player,
+                        &mut rng,
+                    )
+                    .unwrap()
+                    .combat;
+                    if offset < 0 || !in_reach {
+                        assert_eq!(
+                            events,
+                            vec![if offset < 0 {
+                                CombatEvent::OutOfStamina
+                            } else {
+                                CombatEvent::OutOfReach
+                            }]
+                        );
+                        assert_eq!(actor, before);
+                        assert_eq!(target, fighter());
+                        assert_eq!(rng.get_word_pos(), before_rng);
+                    } else {
+                        assert!(matches!(events.as_slice(), [CombatEvent::Hit { .. }]));
+                        assert_eq!(actor.stamina, offset);
+                        assert!(target.hp < fighter().hp);
+                        assert!(rng.get_word_pos() > before_rng);
+                    }
+                    assert_eq!(positions, before_positions);
+                }
+            }
         }
     }
 
@@ -1411,7 +1601,8 @@ mod tests {
                     .combat
             })
             .collect();
-        assert_eq!((a.hp, a.stamina), (100, 32));
+        // #130: same scripted events/HP/RNG, intentional cost-only +4 stamina.
+        assert_eq!((a.hp, a.stamina), (100, 36));
         assert_eq!((b.hp, b.stamina), (72, 50));
         assert_eq!(
             events.concat(),
@@ -1480,7 +1671,7 @@ mod tests {
             let mut rng = ChaCha8Rng::seed_from_u64(SURVIVABILITY_SEED);
             let mut positions = DuelPositions::starting();
             let mut won = false;
-            for _ in 0..MAX_TURNS {
+            for turn in 0..MAX_TURNS {
                 let action = if player.stamina < QUICK_STRIKE_COST {
                     CombatAction::Rest
                 } else {
@@ -1499,7 +1690,20 @@ mod tests {
                 )
                 .unwrap()
                 .combat;
+                println!(
+                    "STRIKE_TURN preset={} round={} side=Player action={action:?} events={events:?} player={player:?} enemy={enemy:?} rng_word={}",
+                    preset.name(),
+                    turn + 1,
+                    rng.get_word_pos()
+                );
                 if events.contains(&CombatEvent::Defeated) {
+                    println!(
+                        "STRIKE_SEED preset={} seed={SURVIVABILITY_SEED} rounds={} player_hp={} player_stamina={}",
+                        preset.name(),
+                        turn + 1,
+                        player.hp,
+                        player.stamina
+                    );
                     won = true;
                     break;
                 }
@@ -1524,6 +1728,12 @@ mod tests {
                 )
                 .unwrap()
                 .combat;
+                println!(
+                    "STRIKE_TURN preset={} round={} side=Enemy action={action:?} events={events:?} player={player:?} enemy={enemy:?} rng_word={}",
+                    preset.name(),
+                    turn + 1,
+                    rng.get_word_pos()
+                );
                 assert!(
                     !events.contains(&CombatEvent::Defeated),
                     "{}: a fresh level-one hero must not fall to {}",
@@ -1872,7 +2082,33 @@ mod tests {
 15:Enemy:Block:[Guarded]|p=99/0/false|e=93/49/true|x=-30,330
 next-roll=85
 "#;
-        assert_eq!(trace.as_bytes(), BEFORE_EFFECTS.as_bytes());
+        // Preserve the pre-#161 literal above byte-for-byte. #130 changes
+        // ONLY Quick5→7 and Heavy15→11: the enemy pays2more on line1,
+        // then4less on line3. No later affordability/Rest-cap branch changes.
+        // Explicit historical epoch mapping, never derived from `trace`.
+        assert_eq!(
+            [QUICK_STRIKE_COST, NORMAL_STRIKE_COST, HEAVY_STRIKE_COST],
+            [7, 9, 11]
+        );
+        let mut expected = BEFORE_EFFECTS.to_owned();
+        for (old, new, count) in [
+            ("|e=100/50/", "|e=100/48/", 2),
+            ("|e=100/35/", "|e=100/37/", 2),
+            ("|e=100/32/", "|e=100/34/", 3),
+            ("|e=93/32/", "|e=93/34/", 1),
+            ("|e=93/52/", "|e=93/54/", 6),
+            ("|e=93/49/", "|e=93/51/", 1),
+        ] {
+            assert_eq!(BEFORE_EFFECTS.matches(old).count(), count);
+            assert!(!BEFORE_EFFECTS.contains(new));
+            assert_eq!(expected.matches(old).count(), count);
+            expected = expected.replace(old, new);
+            assert!(!expected.contains(old));
+            assert_eq!(expected.matches(new).count(), count);
+        }
+        // Full bytes still pin ALL HP/events/Guard/positions and next-roll85,
+        // as well as every explicit new pool value. No fields are filtered.
+        assert_eq!(trace.as_bytes(), expected.as_bytes());
     }
 
     #[test]

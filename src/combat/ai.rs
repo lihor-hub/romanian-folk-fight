@@ -279,6 +279,37 @@ mod tests {
         }
     }
 
+    /// #130: middle tier is a real policy choice even with the power tier
+    /// affordable, not merely the kill-range affordability fallback.
+    #[test]
+    fn normal_is_chosen_with_heavy_affordable_outside_kill_range() {
+        let me = fighter();
+        let foe = fighter();
+        assert!(me.stamina >= HEAVY_STRIKE_COST);
+        assert!(foe.hp > HEAVY_DAMAGE_MULTIPLIER * stats::base_damage(&me.attributes));
+        let mut counts = [0; 3];
+        for seed in 0..256 {
+            match choose_action_at_separation(
+                &me,
+                &foe,
+                &profile(0.5),
+                DuelPositions::starting().separation(),
+                DuelPositions::starting().retreat_space(CombatSide::Enemy),
+                &mut rng(seed),
+            ) {
+                CombatAction::QuickStrike => counts[0] += 1,
+                CombatAction::NormalStrike => counts[1] += 1,
+                CombatAction::HeavyStrike => counts[2] += 1,
+                _ => {}
+            }
+        }
+        println!("STRIKE_AI seeds=0..256 quick_normal_heavy={counts:?}");
+        assert!(
+            counts.into_iter().all(|count| count > 0),
+            "all tiers must occur: {counts:?}"
+        );
+    }
+
     #[test]
     fn out_of_reach_enemy_advances_before_attacking() {
         // One of `fighter()`'s own steps out of reach: a measured step

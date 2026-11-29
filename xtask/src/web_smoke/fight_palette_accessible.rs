@@ -65,6 +65,7 @@
 use std::time::{Duration, Instant};
 
 mod effects;
+mod strikes;
 
 use crate::web_smoke::browser::{self, Checkpoint, PageStatus};
 use crate::web_smoke::desktop_fight_freeze;
@@ -557,6 +558,22 @@ fn run_viewport(
     // Only now extend this same fresh session. The initial normal screenshot,
     // assertions and baseline handling above are unchanged and already complete.
     // New fixture PNGs are mandatory artifacts, never automatically baselines.
+    if let Err(message) = strikes::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "strike-costs-failure.png", png);
+        }
+        if let Ok(Some(raw)) =
+            checkpoint.eval_string(&format!("localStorage.getItem('{REVIEW_PALETTE_KEY}')"))
+        {
+            let _ = artifacts::write_artifact(&dir, "strike-costs-failure-facts.json", raw);
+        }
+        let _ = artifacts::write_artifact(&dir, "strike-costs-failure.log", &message);
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] strike costs"),
+            message,
+            dir,
+        ));
+    }
     if let Err(message) = effects::exercise(&checkpoint, viewport, &dir) {
         if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
             let _ = artifacts::write_artifact(&dir, "effect-fixture-failure.png", png);
