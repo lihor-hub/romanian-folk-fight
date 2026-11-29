@@ -18,6 +18,7 @@ use crate::ui_widgets::focus::{FocusNavigationPlugin, FocusNavigationSet};
 use super::action_palette;
 use super::actions::ExtraDescriptors;
 use super::ai::{self, AiProfile};
+use super::effects::{ActiveEffects, EffectiveStats, LifecycleEvent};
 use super::engine::{self, CombatAction, CombatEvent};
 use super::hud;
 use super::pause::{self, PauseState};
@@ -33,8 +34,7 @@ pub const PRESENTATION_DELAY_SECONDS: f32 = 0.5;
 /// faster `agilitate` opens, ties to the player) and removed when the fight
 /// screen exits.
 ///
-/// The blocking flags live here rather than on the fighters because they are
-/// duel state: they expire on the owner's turn and reset between fights.
+/// Temporary state lives exclusively in [`CombatEffects`].
 /// The fighters' spacing is *not* here — the authoritative geometry is the
 /// [`DuelPositions`] resource (#159), reset by the arena on fight entry and
 /// mutated only through the resolver.
@@ -44,11 +44,15 @@ pub struct CombatTurn {
     pub side: CombatSide,
     /// Set when a fighter is defeated; all combat input stops.
     pub over: bool,
-    /// Whether the player is guarding since their last turn.
-    pub player_blocking: bool,
-    /// Whether the enemy is guarding since their last turn.
-    pub enemy_blocking: bool,
 }
+
+/// ECS adapter for the duel's single lifecycle owner.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct CombatEffects(pub ActiveEffects);
+
+/// Separate from the established combat-log/announcer/animation stream.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct EffectLifecycleEvent(pub LifecycleEvent);
 
 /// Seeded RNG that drives every combat roll; the engine never touches
 /// `thread_rng`. [`setup_combat`] seeds it from the app clock unless one was
@@ -134,6 +138,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Startup, action_palette::load_action_pictograms)
             .add_message::<PlayerActionEvent>()
             .add_message::<CombatLogEvent>()
+            .add_message::<EffectLifecycleEvent>()
             .add_systems(OnEnter(GameState::Fight), (setup_combat, hud::spawn_hud))
             .add_systems(
                 OnExit(GameState::Fight),
@@ -229,6 +234,7 @@ fn setup_combat(
         )));
     }
     commands.init_resource::<CombatPresentation>();
+    commands.init_resource::<CombatEffects>();
     commands.insert_resource(action_palette::PhonePaletteState::default());
     input_focus.clear();
 }
@@ -238,6 +244,7 @@ fn teardown_combat(mut commands: Commands) {
     commands.remove_resource::<CombatTurn>();
     commands.remove_resource::<CombatRng>();
     commands.remove_resource::<CombatPresentation>();
+    commands.remove_resource::<CombatEffects>();
 }
 
 /// Advances the presentation gate before action systems decide whether the
@@ -268,12 +275,7 @@ fn init_turn(
     } else {
         CombatSide::Enemy
     };
-    commands.insert_resource(CombatTurn {
-        side,
-        over: false,
-        player_blocking: false,
-        enemy_blocking: false,
-    });
+    commands.insert_resource(CombatTurn { side, over: false });
 }
 
 /// Debug-only keyboard mapping (the HUD buttons are the real input): 1–4 are
@@ -324,13 +326,15 @@ fn resolve_player_action(
     mut actions: MessageReader<PlayerActionEvent>,
     turn: Option<ResMut<CombatTurn>>,
     rng: Option<ResMut<CombatRng>>,
+    effects: Option<ResMut<CombatEffects>>,
     mut positions: ResMut<DuelPositions>,
     presentation: Option<ResMut<CombatPresentation>>,
     mut log: MessageWriter<CombatLogEvent>,
+    mut lifecycle: MessageWriter<EffectLifecycleEvent>,
     mut player: PlayerQuery,
     mut enemy: EnemyQuery,
 ) {
-    let (Some(mut turn), Some(mut rng)) = (turn, rng) else {
+    let (Some(mut turn), Some(mut rng), Some(mut effects)) = (turn, rng, effects) else {
         return;
     };
     let mut presentation = presentation;
@@ -348,16 +352,20 @@ fn resolve_player_action(
         let (Ok(player), Ok(enemy)) = (player.single_mut(), enemy.single_mut()) else {
             return;
         };
-        apply_action(
+        if !apply_action(
             action,
             CombatSide::Player,
             player,
             enemy,
             &mut turn,
             &mut positions,
+            &mut effects.0,
             &mut rng,
             &mut log,
-        );
+            &mut lifecycle,
+        ) {
+            return;
+        }
         if let Some(presentation) = presentation.as_deref_mut() {
             presentation.start();
         }
@@ -372,14 +380,16 @@ fn resolve_player_action(
 fn enemy_turn(
     turn: Option<ResMut<CombatTurn>>,
     rng: Option<ResMut<CombatRng>>,
+    effects: Option<ResMut<CombatEffects>>,
     mut positions: ResMut<DuelPositions>,
     presentation: Option<ResMut<CombatPresentation>>,
     mut log: MessageWriter<CombatLogEvent>,
+    mut lifecycle: MessageWriter<EffectLifecycleEvent>,
     mut player: PlayerQuery,
     mut enemy: EnemyQuery,
     profile: Query<&AiProfile, With<EnemyFighter>>,
 ) {
-    let (Some(mut turn), Some(mut rng)) = (turn, rng) else {
+    let (Some(mut turn), Some(mut rng), Some(mut effects)) = (turn, rng, effects) else {
         return;
     };
     if turn.side != CombatSide::Enemy || turn.over {
@@ -395,8 +405,25 @@ fn enemy_turn(
     let (Ok(player), Ok(enemy)) = (player.single_mut(), enemy.single_mut()) else {
         return;
     };
-    let me = snapshot(&enemy, turn.enemy_blocking);
-    let foe = snapshot(&player, turn.player_blocking);
+    let effective_snapshot = |fighter: &FighterItem, side| {
+        let base = snapshot(fighter);
+        let stats = effects.0.effective_stats(
+            side,
+            EffectiveStats {
+                attributes: base.attributes,
+                damage_bonus: base.damage_bonus,
+                armor: base.armor,
+            },
+        );
+        engine::FighterState {
+            attributes: stats.attributes,
+            damage_bonus: stats.damage_bonus,
+            armor: stats.armor,
+            ..base
+        }
+    };
+    let me = effective_snapshot(&enemy, CombatSide::Enemy);
+    let foe = effective_snapshot(&player, CombatSide::Player);
     let profile = profile.single().copied().unwrap_or_else(|error| {
         warn!("no unique enemy AiProfile ({error}); using the default");
         AiProfile::default()
@@ -409,16 +436,20 @@ fn enemy_turn(
         positions.retreat_space(CombatSide::Enemy),
         &mut rng.0,
     );
-    apply_action(
+    if !apply_action(
         action,
         CombatSide::Enemy,
         enemy,
         player,
         &mut turn,
         &mut positions,
+        &mut effects.0,
         &mut rng,
         &mut log,
-    );
+        &mut lifecycle,
+    ) {
+        return;
+    }
     if let Some(presentation) = presentation.as_deref_mut() {
         presentation.start();
     }
@@ -432,10 +463,9 @@ type FighterItem<'a> = (
     Mut<'a, Stamina>,
 );
 
-/// Snapshots one side's components (plus its blocking flag from the turn
-/// resource) into a pure [`engine::FighterState`], aggregating the equipped
-/// gear into the flat damage/armor bonuses the engine consumes.
-fn snapshot(fighter: &FighterItem, blocking: bool) -> engine::FighterState {
+/// Snapshots base components and equipment, never temporary state. The owner
+/// projects effective stats for AI reads and for the resolver independently.
+fn snapshot(fighter: &FighterItem) -> engine::FighterState {
     let (attributes, equipment, hp, stamina) = fighter;
     engine::FighterState {
         hp: hp.current,
@@ -443,7 +473,6 @@ fn snapshot(fighter: &FighterItem, blocking: bool) -> engine::FighterState {
         attributes: **attributes,
         damage_bonus: equipment.total_damage_bonus(),
         armor: equipment.total_armor(),
-        blocking,
     }
 }
 
@@ -461,33 +490,37 @@ fn apply_action(
     target: FighterItem,
     turn: &mut CombatTurn,
     positions: &mut DuelPositions,
+    effects: &mut ActiveEffects,
     rng: &mut CombatRng,
     log: &mut MessageWriter<CombatLogEvent>,
-) {
-    let (actor_blocking, target_blocking) = match actor_side {
-        CombatSide::Player => (&mut turn.player_blocking, &mut turn.enemy_blocking),
-        CombatSide::Enemy => (&mut turn.enemy_blocking, &mut turn.player_blocking),
-    };
-    let mut actor_state = snapshot(&actor, *actor_blocking);
-    let mut target_state = snapshot(&target, *target_blocking);
+    lifecycle: &mut MessageWriter<EffectLifecycleEvent>,
+) -> bool {
+    let mut actor_state = snapshot(&actor);
+    let mut target_state = snapshot(&target);
     let (_, _, mut actor_hp, mut actor_stamina) = actor;
     let (_, _, mut target_hp, mut target_stamina) = target;
 
-    let events = engine::resolve_action_positioned(
+    let resolution = engine::resolve_action_positioned(
         &mut actor_state,
         &mut target_state,
         action,
-        positions,
+        engine::DuelContext { positions, effects },
         actor_side,
         &mut rng.0,
     );
+    let resolution = match resolution {
+        Ok(resolution) => resolution,
+        Err(error) => {
+            error!("combat effect application rejected: {error:?}");
+            return false;
+        }
+    };
+    let events = resolution.combat;
 
     actor_hp.current = actor_state.hp;
     actor_stamina.current = actor_state.stamina;
     target_hp.current = target_state.hp;
     target_stamina.current = target_state.stamina;
-    *actor_blocking = actor_state.blocking;
-    *target_blocking = target_state.blocking;
     if events.contains(&CombatEvent::Defeated) {
         turn.over = true;
     }
@@ -498,7 +531,11 @@ fn apply_action(
             event,
         });
     }
+    for event in resolution.lifecycle {
+        lifecycle.write(EffectLifecycleEvent(event));
+    }
     turn.side = actor_side.opponent();
+    true
 }
 
 #[cfg(test)]
@@ -507,6 +544,7 @@ mod tests {
     use crate::arena::ArenaPlugin;
     use crate::arena::animation::FighterClip;
     use crate::character::stats::{CRIT_PERCENT_CAP, HIT_PERCENT_MIN};
+    use crate::combat::effects::{GUARD, GUARD_ID, RemovalReason};
     use crate::core::CorePlugin;
     use crate::creation::PlayerCharacter;
     use crate::flow::FlowPlugin;
@@ -679,8 +717,6 @@ mod tests {
             CombatTurn {
                 side: CombatSide::Player,
                 over: false,
-                player_blocking: false,
-                enemy_blocking: false,
             }
         );
         assert_eq!(
@@ -888,9 +924,132 @@ mod tests {
         let mut app = test_app();
         press_vs_resting_enemy(&mut app, KeyCode::Digit3);
         assert_eq!(player_pools(&mut app), (90, 47), "block costs 3");
-        assert!(turn(&app).player_blocking);
+        assert!(
+            app.world()
+                .resource::<CombatEffects>()
+                .0
+                .contains(CombatSide::Player, super::super::effects::GUARD_ID)
+        );
         press_vs_resting_enemy(&mut app, KeyCode::Digit4);
-        assert!(!turn(&app).player_blocking, "guard lapses on the next turn");
+        assert!(
+            !app.world()
+                .resource::<CombatEffects>()
+                .0
+                .contains(CombatSide::Player, super::super::effects::GUARD_ID),
+            "guard lapses on the next turn"
+        );
+    }
+
+    #[test]
+    fn guard_owner_survives_pause_rejection_presentation_and_opponent_boundary() {
+        let mut app = test_app();
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        let before = app.world().resource::<CombatEffects>().0.clone();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs(1),
+        ));
+        app.world_mut()
+            .resource_mut::<NextState<PauseState>>()
+            .set(PauseState::Paused);
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<CombatEffects>().0,
+            before,
+            "paused time is not an action boundary"
+        );
+        app.world_mut()
+            .resource_mut::<NextState<PauseState>>()
+            .set(PauseState::Running);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        app.update();
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&mut Stamina, With<PlayerFighter>>();
+        query.single_mut(app.world_mut()).unwrap().current = 0;
+        app.world_mut()
+            .write_message(PlayerActionEvent(CombatAction::QuickStrike));
+        app.update();
+        assert_eq!(
+            turn(&app).side,
+            CombatSide::Enemy,
+            "legacy no-op still passes the turn"
+        );
+        assert_eq!(player_pools(&mut app), (90, 0));
+        assert_eq!(
+            app.world().resource::<CombatEffects>().0,
+            before,
+            "rejected strike does not advance effects"
+        );
+        assert!(
+            app.world()
+                .resource::<Messages<EffectLifecycleEvent>>()
+                .is_empty()
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<CombatEffects>().0,
+            before,
+            "presentation frames do not advance effects"
+        );
+        advance_presentation(&mut app);
+        assert_eq!(turn(&app).side, CombatSide::Player);
+        assert_eq!(
+            app.world()
+                .resource::<CombatEffects>()
+                .0
+                .on(CombatSide::Player)
+                .collect::<Vec<_>>(),
+            before.on(CombatSide::Player).collect::<Vec<_>>(),
+            "the opponent's resolved action cannot tick the target's Guard"
+        );
+    }
+
+    #[test]
+    fn full_stamina_rest_expires_guard_and_publishes_only_separate_lifecycle_messages() {
+        let mut app = test_app();
+        app.world_mut()
+            .resource_mut::<CombatEffects>()
+            .0
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        app.world_mut()
+            .write_message(PlayerActionEvent(CombatAction::Rest));
+        app.update();
+        assert_eq!(player_pools(&mut app), (90, 50));
+        assert!(
+            !app.world()
+                .resource::<CombatEffects>()
+                .0
+                .contains(CombatSide::Player, GUARD_ID)
+        );
+        let lifecycle = app
+            .world_mut()
+            .resource_mut::<Messages<EffectLifecycleEvent>>()
+            .drain()
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(lifecycle.as_slice(), [EffectLifecycleEvent(LifecycleEvent::Removed { effect, reason: RemovalReason::Expired })] if effect.definition.id == GUARD_ID)
+        );
+        let combat = app
+            .world_mut()
+            .resource_mut::<Messages<CombatLogEvent>>()
+            .drain()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            combat,
+            vec![CombatLogEvent {
+                actor: CombatSide::Player,
+                action: CombatAction::Rest,
+                event: CombatEvent::Rested { amount: 0 }
+            }]
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -1063,6 +1222,7 @@ mod tests {
         app.update();
         assert!(app.world().get_resource::<CombatTurn>().is_none());
         assert!(app.world().get_resource::<CombatRng>().is_none());
+        assert!(app.world().get_resource::<CombatEffects>().is_none());
     }
 
     /// #200's critical invariant, proven end-to-end through the real ECS

@@ -2726,6 +2726,7 @@ mod tests {
 
         #[test]
         fn gold_journey_seed_wins_the_first_duel() {
+            let mut effects = crate::combat::effects::ActiveEffects::default();
             let mut player = player();
             let (mut enemy, profile) = opponent();
             let mut rng = ChaCha8Rng::seed_from_u64(GOLD_JOURNEY_SEED);
@@ -2741,10 +2742,15 @@ mod tests {
                     &mut player,
                     &mut enemy,
                     action,
-                    &mut positions,
+                    engine::DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
                     CombatSide::Player,
                     &mut rng,
-                );
+                )
+                .unwrap()
+                .combat;
                 if events.contains(&CombatEvent::Defeated) {
                     assert_eq!(
                         enemy.hp, 0,
@@ -2764,10 +2770,15 @@ mod tests {
                     &mut enemy,
                     &mut player,
                     action,
-                    &mut positions,
+                    engine::DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
                     CombatSide::Enemy,
                     &mut rng,
-                );
+                )
+                .unwrap()
+                .combat;
                 assert!(
                     !events.contains(&CombatEvent::Defeated),
                     "turn {turn}: the gold-journey seed must not lose the first duel"

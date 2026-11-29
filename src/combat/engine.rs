@@ -9,6 +9,7 @@ use rand::{Rng, RngExt as _};
 
 use crate::character::{Attributes, stats};
 
+use super::effects::{ActiveEffects, EffectError, EffectiveStats, GUARD, GUARD_ID, LifecycleEvent};
 use super::position::{CombatSide, DuelPositions, leap_distance, step_distance};
 
 /// Stamina cost of [`CombatAction::QuickStrike`].
@@ -87,8 +88,8 @@ impl CombatAction {
 }
 
 /// Snapshot of one fighter for the pure resolver, constructed from the ECS
-/// `Health`/`Stamina`/`Attributes` components (and the blocking flag tracked
-/// by the turn resource).
+/// `Health`/`Stamina`/`Attributes` components. Temporary state is owned by
+/// the duel's [`ActiveEffects`], never copied into fighter snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FighterState {
     /// Current hit points; [`resolve_action`] floors it at 0.
@@ -104,8 +105,6 @@ pub struct FighterState {
     /// halving, floored at 1) — the equipped armor, aggregated from
     /// `Equipment` by the ECS layer.
     pub armor: i32,
-    /// Whether the fighter is guarding since their last turn.
-    pub blocking: bool,
 }
 
 impl FighterState {
@@ -118,7 +117,6 @@ impl FighterState {
             attributes,
             damage_bonus: 0,
             armor: 0,
-            blocking: false,
         }
     }
 
@@ -126,6 +124,20 @@ impl FighterState {
     pub fn max_stamina(&self) -> i32 {
         stats::max_stamina(&self.attributes)
     }
+}
+
+/// Separate channels preserve the existing combat-log/animation stream while
+/// exposing ordered lifecycle changes to later adapters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionResolution {
+    pub combat: Vec<CombatEvent>,
+    pub lifecycle: Vec<LifecycleEvent>,
+}
+
+/// Borrow both authoritative duel stores together for one resolution.
+pub struct DuelContext<'a> {
+    pub positions: &'a mut DuelPositions,
+    pub effects: &'a mut ActiveEffects,
 }
 
 /// What happened during one action resolution. The HUD log, announcer, and
@@ -172,8 +184,9 @@ pub fn player_acts_first(player: &Attributes, enemy: &Attributes) -> bool {
 
 /// Resolves one action of `actor` against `target` at the starting
 /// toe-to-toe placement, discarding the positions afterwards — the
-/// convenience for pure damage-math paths (and their tests) that never
-/// move. Deterministic for a given RNG state.
+/// convenience for a player's pure damage-math paths that never move.
+/// Enemy actions must use [`resolve_action_positioned`] with their explicit
+/// side and the same owner. Deterministic for a given RNG state.
 ///
 /// The actor's guard from a previous [`CombatAction::Block`] lapses when they
 /// execute their next action — a strike rejected for lack of stamina is a
@@ -182,14 +195,18 @@ pub fn resolve_action(
     actor: &mut FighterState,
     target: &mut FighterState,
     action: CombatAction,
+    effects: &mut ActiveEffects,
     rng: &mut impl Rng,
-) -> Vec<CombatEvent> {
+) -> Result<ActionResolution, EffectError> {
     let mut positions = DuelPositions::starting();
     resolve_action_positioned(
         actor,
         target,
         action,
-        &mut positions,
+        DuelContext {
+            positions: &mut positions,
+            effects,
+        },
         CombatSide::Player,
         rng,
     )
@@ -198,12 +215,96 @@ pub fn resolve_action(
 /// Resolves one action while reading/writing the authoritative duel
 /// positions. `actor_side` names which of the two [`DuelPositions`] xs the
 /// actor owns; everything else about resolution is side-symmetric.
+///
+/// All actions except insufficient-stamina strikes count as resolved lifecycle
+/// boundaries: misses, out-of-reach strikes, zero-gain Rest and clamped movement
+/// included. The actor's old Guard expires at resolution end; incoming hits do
+/// not consume the target's Guard. Block's renewal skips that boundary.
+///
+/// Stamina rejection takes precedence over reach. Effect application errors
+/// reject before changing pools, positions or RNG. Combat and lifecycle event
+/// channels stay separate.
 pub fn resolve_action_positioned(
+    actor: &mut FighterState,
+    target: &mut FighterState,
+    action: CombatAction,
+    context: DuelContext<'_>,
+    actor_side: CombatSide,
+    rng: &mut impl Rng,
+) -> Result<ActionResolution, EffectError> {
+    let DuelContext { positions, effects } = context;
+    // A rejected strike passes the ECS turn, but is not an effect boundary.
+    // Match the legacy stamina-before-reach check without consuming RNG.
+    if matches!(
+        action,
+        CombatAction::QuickStrike | CombatAction::NormalStrike | CombatAction::HeavyStrike
+    ) && actor.stamina < action.stamina_cost()
+    {
+        return Ok(ActionResolution {
+            combat: vec![CombatEvent::OutOfStamina],
+            lifecycle: Vec::new(),
+        });
+    }
+    let boundary = effects.action_boundary(actor_side);
+    // Guard application is the only fallible mutation: reject before changing
+    // pools, positions or RNG. Valid gameplay uses the canonical definition.
+    let mut lifecycle = if action == CombatAction::Block {
+        effects.apply(GUARD, actor_side, actor_side)?
+    } else {
+        Vec::new()
+    };
+    let project = |fighter: &FighterState, side| {
+        let stats = effects.effective_stats(
+            side,
+            EffectiveStats {
+                attributes: fighter.attributes,
+                damage_bonus: fighter.damage_bonus,
+                armor: fighter.armor,
+            },
+        );
+        FighterState {
+            attributes: stats.attributes,
+            damage_bonus: stats.damage_bonus,
+            armor: stats.armor,
+            ..*fighter
+        }
+    };
+    let mut projected_actor = project(actor, actor_side);
+    let mut projected_target = project(target, actor_side.opponent());
+    let conditions = StrikeConditions {
+        in_reach: positions.in_melee_reach(),
+        guarding: effects.contains(actor_side.opponent(), GUARD_ID),
+    };
+    let combat = resolve_projected_action(
+        &mut projected_actor,
+        &mut projected_target,
+        action,
+        positions,
+        actor_side,
+        conditions,
+        rng,
+    );
+    actor.hp = projected_actor.hp;
+    actor.stamina = projected_actor.stamina;
+    target.hp = projected_target.hp;
+    target.stamina = projected_target.stamina;
+    lifecycle.extend(effects.advance(boundary));
+    Ok(ActionResolution { combat, lifecycle })
+}
+
+#[derive(Clone, Copy)]
+struct StrikeConditions {
+    in_reach: bool,
+    guarding: bool,
+}
+
+fn resolve_projected_action(
     actor: &mut FighterState,
     target: &mut FighterState,
     action: CombatAction,
     positions: &mut DuelPositions,
     actor_side: CombatSide,
+    conditions: StrikeConditions,
     rng: &mut impl Rng,
 ) -> Vec<CombatEvent> {
     match action {
@@ -213,7 +314,7 @@ pub fn resolve_action_positioned(
             action.stamina_cost(),
             QUICK_STRIKE_BASE_HIT,
             QUICK_DAMAGE_PERCENT,
-            positions.in_melee_reach(),
+            conditions,
             rng,
         ),
         CombatAction::NormalStrike => strike(
@@ -222,7 +323,7 @@ pub fn resolve_action_positioned(
             action.stamina_cost(),
             NORMAL_STRIKE_BASE_HIT,
             NORMAL_DAMAGE_PERCENT,
-            positions.in_melee_reach(),
+            conditions,
             rng,
         ),
         CombatAction::HeavyStrike => strike(
@@ -231,37 +332,35 @@ pub fn resolve_action_positioned(
             action.stamina_cost(),
             HEAVY_STRIKE_BASE_HIT,
             HEAVY_DAMAGE_PERCENT,
-            positions.in_melee_reach(),
+            conditions,
             rng,
         ),
         CombatAction::Block => {
             // Blocking is always available; the cost saturates at 0 so a
             // spent fighter is never left without a defensive option.
             actor.stamina = (actor.stamina - action.stamina_cost()).max(0);
-            actor.blocking = true;
             vec![CombatEvent::Guarded]
         }
         CombatAction::Rest => {
-            actor.blocking = false;
             let amount = REST_RESTORE.min(actor.max_stamina() - actor.stamina);
             actor.stamina += amount;
             vec![CombatEvent::Rested { amount }]
         }
         CombatAction::StepForward => {
             let distance = step_distance(actor.attributes.agilitate);
-            move_fighter(actor, positions, |positions| {
+            move_fighter(positions, |positions| {
                 positions.advance(actor_side, distance)
             })
         }
         CombatAction::StepBack => {
             let distance = step_distance(actor.attributes.agilitate);
-            move_fighter(actor, positions, |positions| {
+            move_fighter(positions, |positions| {
                 positions.retreat(actor_side, distance)
             })
         }
         CombatAction::LeapForward => {
             let distance = leap_distance(actor.attributes.agilitate);
-            move_fighter(actor, positions, |positions| {
+            move_fighter(positions, |positions| {
                 positions.advance(actor_side, distance)
             })
         }
@@ -277,17 +376,15 @@ fn strike(
     cost: i32,
     base_hit: i32,
     damage_percent: i32,
-    in_reach: bool,
+    conditions: StrikeConditions,
     rng: &mut impl Rng,
 ) -> Vec<CombatEvent> {
     if actor.stamina < cost {
         return vec![CombatEvent::OutOfStamina];
     }
-    if !in_reach {
-        actor.blocking = false;
+    if !conditions.in_reach {
         return vec![CombatEvent::OutOfReach];
     }
-    actor.blocking = false;
     actor.stamina -= cost;
 
     let hit_chance = stats::hit_percent(&actor.attributes, &target.attributes, base_hit);
@@ -305,7 +402,7 @@ fn strike(
         / 100)
         .max(1);
     let crit = roll(rng, stats::crit_percent(&actor.attributes));
-    let pre_armor = if target.blocking {
+    let pre_armor = if conditions.guarding {
         // A guard downgrades crits to normal hits, then halves the damage
         // (rounded down).
         base / 2
@@ -315,7 +412,7 @@ fn strike(
         base
     };
     let dmg = (pre_armor - target.armor).max(1);
-    let event = if target.blocking {
+    let event = if conditions.guarding {
         CombatEvent::Blocked { dmg }
     } else if crit {
         CombatEvent::Crit { dmg }
@@ -335,11 +432,9 @@ fn strike(
 /// before/after snapshots. Movement never costs stamina and, like every
 /// other executed action, lapses the actor's guard.
 fn move_fighter(
-    actor: &mut FighterState,
     positions: &mut DuelPositions,
     movement: impl FnOnce(&mut DuelPositions),
 ) -> Vec<CombatEvent> {
-    actor.blocking = false;
     let from = *positions;
     movement(positions);
     vec![CombatEvent::Moved {
@@ -426,14 +521,18 @@ mod tests {
 
     #[test]
     fn quick_strike_hit_deals_base_damage_and_costs_five_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 6 }]);
         assert_eq!(target.hp, 94, "base_damage(putere 4) = 6");
         assert_eq!(actor.stamina, 50, "quick strike costs 5");
@@ -441,6 +540,7 @@ mod tests {
 
     #[test]
     fn movement_actions_change_positions_and_clamp_at_the_edges() {
+        let mut effects = ActiveEffects::default();
         // agilitate 1: the STEP_DISTANCE/LEAP_DISTANCE baseline. The player
         // opens only 120 world units from the left wall, so its second
         // retreat pins there short of MAX_SEPARATION — true wall pinning
@@ -453,10 +553,15 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::StepBack,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Moved {
@@ -472,10 +577,15 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::StepBack,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             positions.player_x, ARENA_BOUNDS.min_x,
             "pinned at the left wall short of the 360 cap"
@@ -488,10 +598,15 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::StepBack,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Moved {
@@ -505,10 +620,15 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::LeapForward,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(positions.separation(), MIN_SEPARATION);
         assert!(positions.in_melee_reach());
     }
@@ -520,6 +640,7 @@ mod tests {
     #[test]
     fn fighters_with_different_agilitate_cover_different_ground_with_the_same_action() {
         let step_of = |agilitate: u32| {
+            let mut effects = ActiveEffects::default();
             let mut actor = FighterState::new(attrs(4, agilitate, 5, 1));
             let mut target = fighter();
             // The enemy side retreats: 220 units of room to its own wall,
@@ -529,10 +650,15 @@ mod tests {
                 &mut actor,
                 &mut target,
                 CombatAction::StepBack,
-                &mut positions,
+                DuelContext {
+                    positions: &mut positions,
+                    effects: &mut effects,
+                },
                 CombatSide::Enemy,
                 &mut rng_hit_no_crit(),
-            );
+            )
+            .unwrap()
+            .combat;
             positions.separation() - MIN_SEPARATION
         };
         assert_eq!(step_of(0), step_distance(0));
@@ -552,6 +678,7 @@ mod tests {
 
     #[test]
     fn far_melee_strikes_are_reach_gated_without_spending_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let mut positions = far_positions();
@@ -559,10 +686,15 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::OutOfReach]);
         assert_eq!(target, fighter(), "target untouched out of reach");
         assert_eq!(actor.stamina, 55, "reach-gated strike spends no stamina");
@@ -571,6 +703,7 @@ mod tests {
 
     #[test]
     fn leap_forward_can_make_a_later_strike_connect() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let mut positions = far_positions();
@@ -578,33 +711,47 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::LeapForward,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert!(positions.in_melee_reach());
         let events = resolve_action_positioned(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 6 }]);
         assert_eq!(target.hp, 94);
     }
 
     #[test]
     fn normal_strike_hit_deals_one_and_a_half_damage_and_costs_nine_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::NormalStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 9 }]);
         assert_eq!(target.hp, 91, "base_damage(putere 4) 6 * 150 / 100 = 9");
         assert_eq!(actor.stamina, 46, "normal strike costs 9");
@@ -612,6 +759,7 @@ mod tests {
 
     #[test]
     fn normal_strike_damage_rounds_down_and_crits_double_it() {
+        let mut effects = ActiveEffects::default();
         // putere 3 -> base damage 5 -> 5 * 150 / 100 = 7 (rounded down).
         let mut actor = FighterState::new(attrs(3, 2, 5, 1));
         let mut target = fighter();
@@ -619,8 +767,11 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::NormalStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 7 }]);
         assert_eq!(target.hp, 93);
 
@@ -630,8 +781,11 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::NormalStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Crit { dmg: 18 }],
@@ -642,6 +796,7 @@ mod tests {
 
     #[test]
     fn normal_strike_is_reach_gated_like_every_melee_strike() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let mut positions = far_positions();
@@ -649,24 +804,33 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::NormalStrike,
-            &mut positions,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
             CombatSide::Player,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::OutOfReach]);
         assert_eq!(actor.stamina, 55, "reach-gated strike spends no stamina");
     }
 
     #[test]
     fn heavy_strike_hit_deals_double_damage_and_costs_fifteen_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::HeavyStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 12 }]);
         assert_eq!(target.hp, 88, "2 * base_damage(putere 4) = 12");
         assert_eq!(actor.stamina, 40, "heavy strike costs 15");
@@ -674,14 +838,18 @@ mod tests {
 
     #[test]
     fn missed_strike_spends_stamina_but_leaves_the_target_untouched() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_miss(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Missed]);
         assert_eq!(target, fighter(), "target untouched on a miss");
         assert_eq!(actor.stamina, 50, "stamina is spent even on a miss");
@@ -689,50 +857,63 @@ mod tests {
 
     #[test]
     fn crit_doubles_quick_strike_damage() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Crit { dmg: 12 }]);
         assert_eq!(target.hp, 88);
     }
 
     #[test]
     fn crit_doubles_heavy_strike_damage() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::HeavyStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Crit { dmg: 24 }]);
         assert_eq!(target.hp, 76);
     }
 
     #[test]
     fn block_raises_the_guard_and_costs_three_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::Block,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Guarded]);
-        assert!(actor.blocking);
+        assert!(effects.contains(CombatSide::Player, GUARD_ID));
         assert_eq!(actor.stamina, 52, "block costs 3");
         assert_eq!(target, fighter(), "block never touches the target");
     }
 
     #[test]
     fn block_with_low_stamina_floors_at_zero() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.stamina = 2;
         let mut target = fighter();
@@ -740,57 +921,81 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::Block,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Guarded]);
-        assert!(actor.blocking);
+        assert!(effects.contains(CombatSide::Player, GUARD_ID));
         assert_eq!(actor.stamina, 0, "stamina floors at 0, never negative");
     }
 
     #[test]
     fn blocked_hit_is_halved_rounded_down() {
+        let mut effects = ActiveEffects::default();
         // putere 3 -> base damage 5 -> blocked to 5 / 2 = 2.
         let mut actor = FighterState::new(attrs(3, 2, 5, 1));
         let mut target = fighter();
-        target.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Blocked { dmg: 2 }]);
         assert_eq!(target.hp, 98);
-        assert!(target.blocking, "guard holds until the blocker's own turn");
+        assert!(
+            effects.contains(CombatSide::Enemy, GUARD_ID),
+            "guard holds until the blocker's own turn"
+        );
     }
 
     #[test]
     fn blocked_hit_deals_at_least_one_damage() {
+        let mut effects = ActiveEffects::default();
         // putere 0 -> base damage 2 -> blocked to (2 / 2).max(1) = 1.
         let mut actor = FighterState::new(attrs(0, 2, 5, 1));
         let mut target = fighter();
-        target.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Blocked { dmg: 1 }]);
         assert_eq!(target.hp, 99);
     }
 
     #[test]
     fn block_downgrades_a_crit_to_a_normal_blocked_hit() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
-        target.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Blocked { dmg: 3 }],
@@ -801,20 +1006,30 @@ mod tests {
 
     #[test]
     fn the_guard_lapses_when_the_blocker_takes_their_next_turn() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
-        actor.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
         let mut target = fighter();
         resolve_action(
             &mut actor,
             &mut target,
             CombatAction::Rest,
+            &mut effects,
             &mut rng_hit_no_crit(),
+        )
+        .unwrap()
+        .combat;
+        assert!(
+            !effects.contains(CombatSide::Player, GUARD_ID),
+            "guard lapses on the actor's next action"
         );
-        assert!(!actor.blocking, "guard lapses on the actor's next action");
     }
 
     #[test]
     fn rest_restores_twenty_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.stamina = 20;
         let mut target = fighter();
@@ -822,14 +1037,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::Rest,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Rested { amount: 20 }]);
         assert_eq!(actor.stamina, 40);
     }
 
     #[test]
     fn rest_never_exceeds_max_stamina() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.stamina = 45; // max is 55
         let mut target = fighter();
@@ -837,28 +1056,36 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::Rest,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Rested { amount: 10 }]);
         assert_eq!(actor.stamina, 55, "capped at max_stamina(vitalitate 5)");
     }
 
     #[test]
     fn rest_at_full_stamina_restores_nothing() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::Rest,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Rested { amount: 0 }]);
         assert_eq!(actor.stamina, 55);
     }
 
     #[test]
     fn strikes_without_enough_stamina_are_rejected_as_no_ops() {
+        let mut effects = ActiveEffects::default();
         for (action, stamina) in [
             (CombatAction::QuickStrike, QUICK_STRIKE_COST - 1),
             (CombatAction::NormalStrike, NORMAL_STRIKE_COST - 1),
@@ -867,7 +1094,15 @@ mod tests {
             let mut actor = fighter();
             actor.stamina = stamina;
             let mut target = fighter();
-            let events = resolve_action(&mut actor, &mut target, action, &mut rng_hit_no_crit());
+            let events = resolve_action(
+                &mut actor,
+                &mut target,
+                action,
+                &mut effects,
+                &mut rng_hit_no_crit(),
+            )
+            .unwrap()
+            .combat;
             assert_eq!(events, vec![CombatEvent::OutOfStamina], "{action:?}");
             assert_eq!(actor.stamina, stamina, "no stamina spent for {action:?}");
             assert_eq!(target, fighter(), "target untouched for {action:?}");
@@ -876,25 +1111,32 @@ mod tests {
 
     #[test]
     fn a_rejected_strike_keeps_the_guard_up() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
-        actor.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
         actor.stamina = QUICK_STRIKE_COST - 1;
         let mut target = fighter();
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::OutOfStamina]);
         assert!(
-            actor.blocking,
+            effects.contains(CombatSide::Player, GUARD_ID),
             "a rejected strike is a true no-op: the guard stays up"
         );
     }
 
     #[test]
     fn a_strike_with_exactly_enough_stamina_lands_and_leaves_zero() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.stamina = QUICK_STRIKE_COST;
         let mut target = fighter();
@@ -902,14 +1144,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 6 }]);
         assert_eq!(actor.stamina, 0);
     }
 
     #[test]
     fn a_lethal_hit_emits_defeated_and_floors_hp_at_zero() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         target.hp = 5; // incoming 6 damage
@@ -917,8 +1163,11 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Hit { dmg: 6 }, CombatEvent::Defeated]
@@ -928,16 +1177,22 @@ mod tests {
 
     #[test]
     fn a_blocked_hit_can_still_defeat() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
-        target.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
         target.hp = 3; // incoming blocked damage is 3
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Blocked { dmg: 3 }, CombatEvent::Defeated]
@@ -947,6 +1202,7 @@ mod tests {
 
     #[test]
     fn weapon_bonus_adds_to_quick_strike_damage() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.damage_bonus = 10; // e.g. a Paloș
         let mut target = fighter();
@@ -954,14 +1210,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 16 }]);
         assert_eq!(target.hp, 84, "base_damage 6 + weapon 10");
     }
 
     #[test]
     fn heavy_strikes_double_the_armed_base_damage() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.damage_bonus = 10;
         let mut target = fighter();
@@ -969,14 +1229,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::HeavyStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 32 }]);
         assert_eq!(target.hp, 68, "2 * (base_damage 6 + weapon 10)");
     }
 
     #[test]
     fn crits_double_the_armed_damage() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.damage_bonus = 10;
         let mut target = fighter();
@@ -984,14 +1248,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Crit { dmg: 32 }]);
         assert_eq!(target.hp, 68, "2 * (base_damage 6 + weapon 10)");
     }
 
     #[test]
     fn armor_subtracts_from_normal_hits() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         target.armor = 4;
@@ -999,14 +1267,18 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(events, vec![CombatEvent::Hit { dmg: 2 }]);
         assert_eq!(target.hp, 98, "base_damage 6 - armor 4");
     }
 
     #[test]
     fn armor_subtracts_after_the_crit_doubling() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         let mut target = fighter();
         target.armor = 4;
@@ -1014,8 +1286,11 @@ mod tests {
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Crit { dmg: 8 }],
@@ -1026,17 +1301,23 @@ mod tests {
 
     #[test]
     fn armor_subtracts_after_the_block_halving() {
+        let mut effects = ActiveEffects::default();
         let mut actor = fighter();
         actor.damage_bonus = 10; // armed base 16
         let mut target = fighter();
-        target.blocking = true;
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
         target.armor = 3;
         let events = resolve_action(
             &mut actor,
             &mut target,
             CombatAction::QuickStrike,
+            &mut effects,
             &mut rng_hit_no_crit(),
-        );
+        )
+        .unwrap()
+        .combat;
         assert_eq!(
             events,
             vec![CombatEvent::Blocked { dmg: 5 }],
@@ -1057,10 +1338,22 @@ mod tests {
             let mut rng = rng;
             let mut actor = fighter();
             let mut target = fighter();
-            target.blocking = blocking;
+            let mut effects = ActiveEffects::default();
+            if blocking {
+                effects
+                    .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+                    .unwrap();
+            }
             target.armor = 100;
-            let events =
-                resolve_action(&mut actor, &mut target, CombatAction::QuickStrike, &mut rng);
+            let events = resolve_action(
+                &mut actor,
+                &mut target,
+                CombatAction::QuickStrike,
+                &mut effects,
+                &mut rng,
+            )
+            .unwrap()
+            .combat;
             assert_eq!(events, vec![expected_event]);
             assert_eq!(target.hp, 99, "{expected_event:?} floors at 1 damage");
         }
@@ -1074,6 +1367,7 @@ mod tests {
     /// through no equipment code path.
     #[test]
     fn unarmed_fighters_reproduce_pre_equipment_numbers() {
+        let mut effects = ActiveEffects::default();
         let mut a = fighter();
         let mut b = FighterState::new(attrs(2, 3, 4, 6));
         assert_eq!(
@@ -1092,7 +1386,11 @@ mod tests {
         ];
         let events: Vec<Vec<CombatEvent>> = script
             .iter()
-            .map(|&action| resolve_action(&mut a, &mut b, action, &mut rng))
+            .map(|&action| {
+                resolve_action(&mut a, &mut b, action, &mut effects, &mut rng)
+                    .unwrap()
+                    .combat
+            })
             .collect();
         assert_eq!((a.hp, a.stamina), (100, 32));
         assert_eq!((b.hp, b.stamina), (72, 50));
@@ -1120,12 +1418,17 @@ mod tests {
             CombatAction::HeavyStrike,
         ];
         let run = || {
+            let mut effects = ActiveEffects::default();
             let mut a = fighter();
             let mut b = FighterState::new(attrs(2, 3, 4, 6));
             let mut rng = ChaCha8Rng::seed_from_u64(12);
             let events: Vec<Vec<CombatEvent>> = script
                 .iter()
-                .map(|&action| resolve_action(&mut a, &mut b, action, &mut rng))
+                .map(|&action| {
+                    resolve_action(&mut a, &mut b, action, &mut effects, &mut rng)
+                        .unwrap()
+                        .combat
+                })
                 .collect();
             (a, b, events)
         };
@@ -1149,6 +1452,7 @@ mod tests {
 
         let first = &LADDER[0];
         for preset in HeroPreset::ALL {
+            let mut effects = ActiveEffects::default();
             let mut player = FighterState::new(preset.attributes());
             let mut enemy = FighterState::new(first.attrs);
             let profile = AiProfile {
@@ -1167,10 +1471,15 @@ mod tests {
                     &mut player,
                     &mut enemy,
                     action,
-                    &mut positions,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
                     CombatSide::Player,
                     &mut rng,
-                );
+                )
+                .unwrap()
+                .combat;
                 if events.contains(&CombatEvent::Defeated) {
                     won = true;
                     break;
@@ -1187,10 +1496,15 @@ mod tests {
                     &mut enemy,
                     &mut player,
                     action,
-                    &mut positions,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
                     CombatSide::Enemy,
                     &mut rng,
-                );
+                )
+                .unwrap()
+                .combat;
                 assert!(
                     !events.contains(&CombatEvent::Defeated),
                     "{}: a fresh level-one hero must not fall to {}",
@@ -1208,6 +1522,389 @@ mod tests {
             );
             assert!(player.hp > 0, "{}: survives the win", preset.name());
         }
+    }
+
+    #[test]
+    fn guard_immunity_rejection_preserves_duel_state_and_rng() {
+        use crate::combat::effects::{Duration, EffectDefinition, EffectId};
+
+        let mut effects = ActiveEffects::default();
+        effects
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        effects
+            .apply(
+                EffectDefinition {
+                    id: EffectId("fixture-guard-immunity"),
+                    duration: Duration::Actions(2),
+                    grants_immunity: &[GUARD_ID],
+                    ..GUARD
+                },
+                CombatSide::Enemy,
+                CombatSide::Player,
+            )
+            .unwrap();
+        let mut actor = fighter();
+        actor.hp = 23;
+        actor.stamina = 17;
+        actor.damage_bonus = 3;
+        let mut target = fighter();
+        target.hp = 19;
+        target.stamina = 8;
+        target.armor = 2;
+        let mut positions = far_positions();
+        let mut rng = ChaCha8Rng::seed_from_u64(161);
+        let before = (actor, target, positions, effects.clone());
+        let mut untouched_rng = rng.clone();
+        let word_position = rng.get_word_pos();
+
+        let result = resolve_action_positioned(
+            &mut actor,
+            &mut target,
+            CombatAction::Block,
+            DuelContext {
+                positions: &mut positions,
+                effects: &mut effects,
+            },
+            CombatSide::Player,
+            &mut rng,
+        );
+        assert_eq!(
+            result,
+            Err(EffectError::Immune {
+                effect: GUARD_ID,
+                granted_by: super::super::effects::InstanceId(2)
+            })
+        );
+        assert_eq!(
+            (actor, target, positions, effects),
+            before,
+            "rejection cannot spend pools, move fighters, refresh Guard or advance durations"
+        );
+        assert_eq!(
+            rng.get_word_pos(),
+            word_position,
+            "rejection consumes no RNG words"
+        );
+        assert_eq!(rng.random_range(0..100), untouched_rng.random_range(0..100));
+    }
+
+    /// Frozen before the #161 ownership migration: includes existing Guard
+    /// on both sides, rejected stamina/reach attempts, renewal and movement.
+    #[test]
+    fn legacy_guard_seeded_trace_contract() {
+        let mut effects = ActiveEffects::default();
+        use std::fmt::Write as _;
+        let mut player = fighter();
+        let mut enemy = fighter();
+        player.stamina = 3;
+        player.armor = 3;
+        enemy.armor = 2;
+        effects
+            .apply(GUARD, CombatSide::Player, CombatSide::Player)
+            .unwrap();
+        effects
+            .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+            .unwrap();
+        let mut positions = DuelPositions::starting();
+        let mut rng = ChaCha8Rng::seed_from_u64(161);
+        let mut trace = String::new();
+        for (index, action) in [
+            CombatAction::QuickStrike,
+            CombatAction::QuickStrike,
+            CombatAction::Block,
+            CombatAction::HeavyStrike,
+            CombatAction::Rest,
+            CombatAction::Block,
+            CombatAction::StepBack,
+            CombatAction::LeapForward,
+            CombatAction::NormalStrike,
+            CombatAction::Rest,
+            CombatAction::Block,
+            CombatAction::StepBack,
+            CombatAction::NormalStrike,
+            CombatAction::HeavyStrike,
+            CombatAction::HeavyStrike,
+            CombatAction::Block,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 2 {
+                player.stamina = 0;
+            }
+            if index == 12 {
+                positions = far_positions();
+                player.stamina = 9;
+            }
+            if index == 14 {
+                player.stamina = 0;
+            }
+            let side = if index % 2 == 0 {
+                CombatSide::Player
+            } else {
+                CombatSide::Enemy
+            };
+            let events = if side == CombatSide::Player {
+                resolve_action_positioned(
+                    &mut player,
+                    &mut enemy,
+                    action,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
+                    side,
+                    &mut rng,
+                )
+                .unwrap()
+                .combat
+            } else {
+                resolve_action_positioned(
+                    &mut enemy,
+                    &mut player,
+                    action,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
+                    side,
+                    &mut rng,
+                )
+                .unwrap()
+                .combat
+            };
+            writeln!(
+                trace,
+                "{index}:{side:?}:{action:?}:{events:?}|p={}/{}/{}|e={}/{}/{}|x={},{}",
+                player.hp,
+                player.stamina,
+                effects.contains(CombatSide::Player, GUARD_ID),
+                enemy.hp,
+                enemy.stamina,
+                effects.contains(CombatSide::Enemy, GUARD_ID),
+                positions.player_x,
+                positions.enemy_x
+            )
+            .unwrap();
+        }
+        writeln!(trace, "next-roll={}", rng.random_range(0..100)).unwrap();
+        const BEFORE_EFFECTS: &str = r#"0:Player:QuickStrike:[OutOfStamina]|p=100/3/true|e=100/55/true|x=-30,110
+1:Enemy:QuickStrike:[Blocked { dmg: 1 }]|p=99/3/true|e=100/50/false|x=-30,110
+2:Player:Block:[Guarded]|p=99/0/true|e=100/50/false|x=-30,110
+3:Enemy:HeavyStrike:[Missed]|p=99/0/true|e=100/35/false|x=-30,110
+4:Player:Rest:[Rested { amount: 20 }]|p=99/20/false|e=100/35/false|x=-30,110
+5:Enemy:Block:[Guarded]|p=99/20/false|e=100/32/true|x=-30,110
+6:Player:StepBack:[Moved { from: DuelPositions { player_x: -30.0, enemy_x: 110.0 }, to: DuelPositions { player_x: -150.0, enemy_x: 110.0 } }]|p=99/20/false|e=100/32/true|x=-150,110
+7:Enemy:LeapForward:[Moved { from: DuelPositions { player_x: -150.0, enemy_x: 110.0 }, to: DuelPositions { player_x: -150.0, enemy_x: -10.0 } }]|p=99/20/false|e=100/32/false|x=-150,-10
+8:Player:NormalStrike:[Hit { dmg: 7 }]|p=99/11/false|e=93/32/false|x=-150,-10
+9:Enemy:Rest:[Rested { amount: 20 }]|p=99/11/false|e=93/52/false|x=-150,-10
+10:Player:Block:[Guarded]|p=99/8/true|e=93/52/false|x=-150,-10
+11:Enemy:StepBack:[Moved { from: DuelPositions { player_x: -150.0, enemy_x: -10.0 }, to: DuelPositions { player_x: -150.0, enemy_x: 110.0 } }]|p=99/8/true|e=93/52/false|x=-150,110
+12:Player:NormalStrike:[OutOfReach]|p=99/9/false|e=93/52/false|x=-30,330
+13:Enemy:HeavyStrike:[OutOfReach]|p=99/9/false|e=93/52/false|x=-30,330
+14:Player:HeavyStrike:[OutOfStamina]|p=99/0/false|e=93/52/false|x=-30,330
+15:Enemy:Block:[Guarded]|p=99/0/false|e=93/49/true|x=-30,330
+next-roll=85
+"#;
+        assert_eq!(trace.as_bytes(), BEFORE_EFFECTS.as_bytes());
+    }
+
+    #[test]
+    fn legacy_guard_clamped_movement_and_zero_rest_still_cancel() {
+        let mut effects = ActiveEffects::default();
+        for action in [CombatAction::StepBack, CombatAction::Rest] {
+            let mut actor = fighter();
+            let mut target = fighter();
+            effects
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            let mut positions = DuelPositions::starting();
+            positions.player_x = ARENA_BOUNDS.min_x;
+            let mut rng = ChaCha8Rng::seed_from_u64(161);
+            let mut untouched_rng = rng.clone();
+            resolve_action_positioned(
+                &mut actor,
+                &mut target,
+                action,
+                DuelContext {
+                    positions: &mut positions,
+                    effects: &mut effects,
+                },
+                CombatSide::Player,
+                &mut rng,
+            )
+            .unwrap()
+            .combat;
+            assert!(
+                !effects.contains(CombatSide::Player, GUARD_ID),
+                "{action:?} still counts even without movement/recovery"
+            );
+            assert_eq!(rng.random_range(0..100), untouched_rng.random_range(0..100));
+        }
+    }
+
+    #[test]
+    fn effective_modifiers_affect_resolution_without_rewriting_base_stats() {
+        use crate::combat::effects::{Duration, EffectDefinition, EffectId, Stat, StatModifier};
+        let mut effects = ActiveEffects::default();
+        effects
+            .apply(
+                EffectDefinition {
+                    id: EffectId("fixture-damage"),
+                    duration: Duration::Actions(2),
+                    modifiers: &[StatModifier {
+                        stat: Stat::DamageBonus,
+                        amount: 4,
+                    }],
+                    ..GUARD
+                },
+                CombatSide::Player,
+                CombatSide::Player,
+            )
+            .unwrap();
+        effects
+            .apply(
+                EffectDefinition {
+                    id: EffectId("fixture-armor"),
+                    duration: Duration::Actions(2),
+                    modifiers: &[StatModifier {
+                        stat: Stat::Armor,
+                        amount: 2,
+                    }],
+                    ..GUARD
+                },
+                CombatSide::Enemy,
+                CombatSide::Enemy,
+            )
+            .unwrap();
+        let mut actor = fighter();
+        let mut target = fighter();
+        let events = resolve_action(
+            &mut actor,
+            &mut target,
+            CombatAction::NormalStrike,
+            &mut effects,
+            &mut rng_hit_no_crit(),
+        )
+        .unwrap();
+        assert_eq!(events.combat, vec![CombatEvent::Hit { dmg: 13 }]);
+        assert_eq!(target.hp, 87);
+        assert_eq!(actor.damage_bonus, 0);
+        assert_eq!(target.armor, 0);
+        assert_eq!(actor.attributes, fighter().attributes);
+        assert_eq!(
+            effects.on(CombatSide::Player).next().unwrap().remaining,
+            Duration::Actions(1)
+        );
+        assert_eq!(
+            effects.on(CombatSide::Enemy).next().unwrap().remaining,
+            Duration::Actions(2)
+        );
+    }
+
+    #[test]
+    fn simultaneous_effects_and_guard_have_byte_identical_seeded_traces() {
+        use crate::combat::effects::{
+            Duration, EffectDefinition, EffectId, StackPolicy, Stat, StatModifier,
+        };
+        use std::fmt::Write as _;
+
+        fn trace(seed: u64) -> Vec<u8> {
+            let buff = EffectDefinition {
+                id: EffectId("fixture-buff"),
+                duration: Duration::Actions(2),
+                modifiers: &[StatModifier {
+                    stat: Stat::DamageBonus,
+                    amount: 2,
+                }],
+                curable: true,
+                ..GUARD
+            };
+            let debuff = EffectDefinition {
+                id: EffectId("fixture-debuff"),
+                duration: Duration::Actions(3),
+                stack: StackPolicy::Stack { max: 2 },
+                modifiers: &[StatModifier {
+                    stat: Stat::Armor,
+                    amount: -1,
+                }],
+                curable: true,
+                ..GUARD
+            };
+            let mut effects = ActiveEffects::default();
+            effects
+                .apply(buff, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            effects
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            effects
+                .apply(debuff, CombatSide::Enemy, CombatSide::Player)
+                .unwrap();
+            effects
+                .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+                .unwrap();
+            let mut player = fighter();
+            let mut enemy = fighter();
+            let mut positions = DuelPositions::starting();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut trace = format!("start={effects:?}\n");
+            for (index, action) in [
+                CombatAction::Block,
+                CombatAction::QuickStrike,
+                CombatAction::NormalStrike,
+                CombatAction::Block,
+                CombatAction::Rest,
+                CombatAction::HeavyStrike,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let side = if index % 2 == 0 {
+                    CombatSide::Player
+                } else {
+                    CombatSide::Enemy
+                };
+                let (actor, target) = if side == CombatSide::Player {
+                    (&mut player, &mut enemy)
+                } else {
+                    (&mut enemy, &mut player)
+                };
+                let resolution = resolve_action_positioned(
+                    actor,
+                    target,
+                    action,
+                    DuelContext {
+                        positions: &mut positions,
+                        effects: &mut effects,
+                    },
+                    side,
+                    &mut rng,
+                )
+                .unwrap();
+                assert_eq!(
+                    player.attributes,
+                    fighter().attributes,
+                    "projections never rewrite base attributes"
+                );
+                let next_roll = rng.clone().random_range(0..100);
+                writeln!(trace, "{index}:{side:?}:{resolution:?}|p={player:?}|e={enemy:?}|effects={effects:?}|next={next_roll}").unwrap();
+            }
+            trace.into_bytes()
+        }
+        let actual = trace(161);
+        assert_eq!(
+            actual,
+            trace(161),
+            "same seed and starting effects must produce byte-identical state/event/RNG traces"
+        );
+        assert_ne!(
+            actual,
+            trace(162),
+            "the trace includes actual RNG state, not a constant fixture"
+        );
+        println!("{}", String::from_utf8(actual).unwrap());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 pub mod action_palette;
 pub mod actions;
 pub mod ai;
+pub mod effects;
 pub mod engine;
 pub mod hud;
 pub mod pause;
