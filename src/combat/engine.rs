@@ -584,8 +584,7 @@ mod tests {
             CombatSide::Player,
             &mut rng_hit_no_crit(),
         )
-        .unwrap()
-        .combat;
+        .unwrap();
         assert_eq!(
             positions.player_x, ARENA_BOUNDS.min_x,
             "pinned at the left wall short of the 360 cap"
@@ -627,8 +626,7 @@ mod tests {
             CombatSide::Player,
             &mut rng_hit_no_crit(),
         )
-        .unwrap()
-        .combat;
+        .unwrap();
         assert_eq!(positions.separation(), MIN_SEPARATION);
         assert!(positions.in_melee_reach());
     }
@@ -657,8 +655,7 @@ mod tests {
                 CombatSide::Enemy,
                 &mut rng_hit_no_crit(),
             )
-            .unwrap()
-            .combat;
+            .unwrap();
             positions.separation() - MIN_SEPARATION
         };
         assert_eq!(step_of(0), step_distance(0));
@@ -718,8 +715,7 @@ mod tests {
             CombatSide::Player,
             &mut rng_hit_no_crit(),
         )
-        .unwrap()
-        .combat;
+        .unwrap();
         assert!(positions.in_melee_reach());
         let events = resolve_action_positioned(
             &mut actor,
@@ -1019,8 +1015,7 @@ mod tests {
             &mut effects,
             &mut rng_hit_no_crit(),
         )
-        .unwrap()
-        .combat;
+        .unwrap();
         assert!(
             !effects.contains(CombatSide::Player, GUARD_ID),
             "guard lapses on the actor's next action"
@@ -1734,8 +1729,7 @@ next-roll=85
                 CombatSide::Player,
                 &mut rng,
             )
-            .unwrap()
-            .combat;
+            .unwrap();
             assert!(
                 !effects.contains(CombatSide::Player, GUARD_ID),
                 "{action:?} still counts even without movement/recovery"

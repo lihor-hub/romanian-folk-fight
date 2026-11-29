@@ -975,7 +975,6 @@ mod tests {
         let enemy_turn_over = CombatTurn {
             side: CombatSide::Enemy,
             over: true,
-            ..PLAYER_TURN
         };
         // Presentation-busy outranks every turn/reach/stamina condition,
         // even when all of them also apply (out of reach, out of stamina).
