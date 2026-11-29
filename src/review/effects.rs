@@ -190,10 +190,9 @@ impl EffectEvidence<'_, '_> {
                                 "label-duration"
                             },
                         )
-                    } else if let Some(heading) = heading {
-                        (None, heading.side, heading.placement, "owner")
                     } else {
-                        return None;
+                        let heading = heading?;
+                        (None, heading.side, heading.placement, "owner")
                     };
                     if located != placement {
                         return None;
