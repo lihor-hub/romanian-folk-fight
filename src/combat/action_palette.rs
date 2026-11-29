@@ -1862,8 +1862,8 @@ mod tests {
         let quick = find_button(&mut app, "quick-strike");
         let text = find_cost_or_reason_text(&mut app, quick);
         assert!(
-            text.ends_with("% · -5") || text.contains("% · -5"),
-            "banner quick-strike info line {text:?} must be the compact \"<hit>% · -5\" form"
+            text.ends_with("% · -7") || text.contains("% · -7"),
+            "banner quick-strike info line {text:?} must be the compact \"<hit>% · -7\" form"
         );
         let rest = find_button(&mut app, "rest");
         assert_eq!(find_cost_or_reason_text(&mut app, rest), "+20");
@@ -2004,7 +2004,7 @@ mod tests {
         drain_enemy_stamina(&mut app);
         press_button_and_wait(&mut app, CombatAction::QuickStrike);
         assert_eq!(enemy_pools(&mut app), (64, 20));
-        assert_eq!(player_pools(&mut app), (90, 45));
+        assert_eq!(player_pools(&mut app), (90, 43));
         assert_eq!(turn(&app).side, CombatSide::Player);
     }
 
@@ -2017,7 +2017,7 @@ mod tests {
         let heavy = find_button(&mut app, "heavy-strike");
         assert!(
             app.world().entity(heavy).contains::<DisabledButton>(),
-            "heavy strike greys out below its 15 cost"
+            "heavy strike greys out below its 11 cost"
         );
         assert_eq!(
             app.world().get::<BackgroundColor>(heavy).map(|b| b.0),
@@ -2048,7 +2048,7 @@ mod tests {
         // The subtitle line now shows a specific Romanian reason instead of
         // the cost.
         let reason_text = find_cost_or_reason_text(&mut app, heavy);
-        assert_eq!(reason_text, "Stamina insuficientă (nevoie 15).");
+        assert_eq!(reason_text, "Stamina insuficientă (nevoie 11).");
     }
 
     fn find_cost_or_reason_text(app: &mut App, button: Entity) -> String {
@@ -2389,10 +2389,10 @@ mod tests {
             let heavy = find_button(&mut app, "heavy-strike");
             assert!(
                 app.world().entity(heavy).contains::<DisabledButton>(),
-                "heavy strike greys out below its 15 cost on phone too"
+                "heavy strike greys out below its 11 cost on phone too"
             );
             let reason = find_cost_or_reason_text(&mut app, heavy);
-            assert_eq!(reason, "Stamina insuficientă (nevoie 15).");
+            assert_eq!(reason, "Stamina insuficientă (nevoie 11).");
         }
 
         #[test]

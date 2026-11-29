@@ -779,7 +779,9 @@ pub(super) fn apply_responsive_hud_layout(
 #[cfg(test)]
 mod tests {
     use super::super::action_palette::{ActionButton, ActionCostOrReason};
-    use super::super::engine::{CombatAction, HEAVY_STRIKE_BASE_HIT, QUICK_STRIKE_BASE_HIT};
+    use super::super::engine::{
+        CombatAction, HEAVY_STRIKE_BASE_HIT, NORMAL_STRIKE_BASE_HIT, QUICK_STRIKE_BASE_HIT,
+    };
     use super::super::position::{CombatSide, DuelPositions, MIN_SEPARATION, STEP_DISTANCE};
     use super::super::systems::{CombatPlugin, CombatRng, PlayerActionEvent};
     use super::*;
@@ -1540,11 +1542,10 @@ mod tests {
             .unwrap_or_else(|| panic!("no ActionCostOrReason child found for {action:?}"))
     }
 
-    /// #124's acceptance test: `Lovitură iute` and `Lovitură grea` each show a
-    /// hit percentage matching `stats::hit_percent` for the current matchup.
-    /// The fixture player ties the first ladder opponent's `agilitate`, so
-    /// each strike's percentage equals its own base hit chance exactly (see
-    /// `PLAYER_ATTRIBUTES`'s doc comment).
+    /// #124/#130: Quick, Normal and Heavy each render their own distinct
+    /// hit percentage from `stats::hit_percent`. This non-clamped fixture
+    /// ties player `atac` to the first ladder opponent's `aparare`, so the
+    /// percentages equal the three base hit chances.
     #[test]
     fn strike_buttons_show_the_hit_chance_matching_stats_hit_percent() {
         let mut app = test_app();
@@ -1558,6 +1559,14 @@ mod tests {
             "quick strike sub-label {quick_text:?} must show {expected_quick}%"
         );
 
+        let expected_normal =
+            stats::hit_percent(&PLAYER_ATTRIBUTES, &enemy_attrs, NORMAL_STRIKE_BASE_HIT);
+        let normal_text = action_sublabel_text(&mut app, CombatAction::NormalStrike);
+        assert!(
+            normal_text.contains(&format!("{expected_normal}%")),
+            "normal strike sub-label {normal_text:?} must show {expected_normal}%"
+        );
+
         let expected_heavy =
             stats::hit_percent(&PLAYER_ATTRIBUTES, &enemy_attrs, HEAVY_STRIKE_BASE_HIT);
         let heavy_text = action_sublabel_text(&mut app, CombatAction::HeavyStrike);
@@ -1565,6 +1574,8 @@ mod tests {
             heavy_text.contains(&format!("{expected_heavy}%")),
             "heavy strike sub-label {heavy_text:?} must show {expected_heavy}%"
         );
+        assert!(expected_quick > expected_normal && expected_normal > expected_heavy);
+        println!("STRIKE_HUD {quick_text:?} / {normal_text:?} / {heavy_text:?}");
     }
 
     /// #124's second acceptance test: non-attack actions never show a `%`.

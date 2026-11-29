@@ -773,10 +773,10 @@ mod tests {
     fn key_one_quick_strikes_and_the_drained_enemy_rests() {
         let mut app = test_app();
         press_vs_resting_enemy(&mut app, KeyCode::Digit1);
-        // Player: hit for base damage 6, -5 stamina. Enemy reply: forced
+        // Player: hit for base damage 6, -7 stamina. Enemy reply: forced
         // Rest, +20 stamina. Turn is back with the player.
         assert_eq!(enemy_pools(&mut app), (64, 20));
-        assert_eq!(player_pools(&mut app), (90, 45));
+        assert_eq!(player_pools(&mut app), (90, 43));
         assert_eq!(turn(&app).side, CombatSide::Player);
     }
 
@@ -787,7 +787,7 @@ mod tests {
         drain_enemy_stamina(&mut app);
         press(&mut app, KeyCode::Digit1);
         assert_eq!(enemy_pools(&mut app), (64, 0), "player hit resolved");
-        assert_eq!(player_pools(&mut app), (90, 45));
+        assert_eq!(player_pools(&mut app), (90, 43));
         assert_eq!(turn(&app).side, CombatSide::Enemy);
         assert!(presentation_busy(&app));
 
@@ -883,7 +883,7 @@ mod tests {
         let mut app = test_app();
         press_vs_resting_enemy(&mut app, KeyCode::Digit2);
         assert_eq!(enemy_pools(&mut app), (58, 20), "70 hp - 2 * 6 damage");
-        assert_eq!(player_pools(&mut app), (90, 35), "heavy strike costs 15");
+        assert_eq!(player_pools(&mut app), (90, 39), "heavy strike costs 11");
     }
 
     fn positions(app: &App) -> DuelPositions {
@@ -1480,11 +1480,11 @@ mod tests {
     fn key_four_rests_stamina_back_up_to_the_cap() {
         let mut app = test_app();
         for _ in 0..3 {
-            press_vs_resting_enemy(&mut app, KeyCode::Digit2); // 3 heavy strikes: 50 -> 5
+            press_vs_resting_enemy(&mut app, KeyCode::Digit2); // 3 heavy strikes: 50 -> 17
         }
-        assert_eq!(player_pools(&mut app).1, 5);
+        assert_eq!(player_pools(&mut app).1, 17);
         press_vs_resting_enemy(&mut app, KeyCode::Digit4);
-        assert_eq!(player_pools(&mut app).1, 25, "rest restores 20");
+        assert_eq!(player_pools(&mut app).1, 37, "rest restores 20");
         press_vs_resting_enemy(&mut app, KeyCode::Digit4);
         press_vs_resting_enemy(&mut app, KeyCode::Digit4);
         assert_eq!(player_pools(&mut app).1, 50, "capped at max stamina");
@@ -1494,14 +1494,25 @@ mod tests {
     #[test]
     fn a_strike_without_stamina_is_a_no_op_but_passes_the_turn() {
         let mut app = test_app();
-        for _ in 0..3 {
-            press_vs_resting_enemy(&mut app, KeyCode::Digit2); // 50 -> 5 stamina
-        }
-        assert_eq!(player_pools(&mut app).1, 5);
-        let enemy_hp = enemy_pools(&mut app).0;
-        press_vs_resting_enemy(&mut app, KeyCode::Digit2); // needs 15, has 5
-        assert_eq!(enemy_pools(&mut app).0, enemy_hp, "no damage dealt");
-        assert_eq!(player_pools(&mut app).1, 5, "no stamina spent");
+        let below_cost = CombatAction::HeavyStrike.stamina_cost() - 1;
+        app.world_mut()
+            .query_filtered::<&mut Stamina, With<PlayerFighter>>()
+            .single_mut(app.world_mut())
+            .unwrap()
+            .current = below_cost;
+        assert_eq!(player_pools(&mut app), (90, below_cost));
+        assert_eq!(
+            enemy_pools(&mut app).0,
+            70,
+            "no setup hits change the fixture"
+        );
+        press_vs_resting_enemy(&mut app, KeyCode::Digit2);
+        assert_eq!(enemy_pools(&mut app).0, 70, "no damage dealt");
+        assert_eq!(
+            player_pools(&mut app),
+            (90, below_cost),
+            "no HP or stamina spent"
+        );
         assert_eq!(
             enemy_pools(&mut app).1,
             20,
@@ -1521,7 +1532,7 @@ mod tests {
                 break;
             }
             drain_enemy_stamina(&mut app);
-            let key = if player_pools(&mut app).1 >= 5 {
+            let key = if player_pools(&mut app).1 >= CombatAction::QuickStrike.stamina_cost() {
                 KeyCode::Digit1
             } else {
                 KeyCode::Digit4
