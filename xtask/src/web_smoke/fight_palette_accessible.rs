@@ -64,6 +64,8 @@
 
 use std::time::{Duration, Instant};
 
+mod effects;
+
 use crate::web_smoke::browser::{self, Checkpoint, PageStatus};
 use crate::web_smoke::desktop_fight_freeze;
 use crate::web_smoke::error::SmokeError;
@@ -263,6 +265,7 @@ struct PaletteSnapshot {
     fits: bool,
     phone: Option<PhonePaletteSnapshot>,
     focus: Option<FocusSnapshot>,
+    effects: Option<effects::EffectSnapshot>,
 }
 
 fn read_palette(checkpoint: &Checkpoint) -> Result<Option<PaletteSnapshot>, String> {
@@ -365,84 +368,85 @@ fn run_viewport(
         artifacts::scenario_dir(SCENARIO).join(format!("chrome-profile-{}", viewport.name));
     let _ = std::fs::remove_dir_all(&profile_dir);
 
-    let outcome = (|| -> Result<(PageStatus, Vec<u8>, Readiness, Vec<String>), String> {
-        // DPR 1 (#198's `browser::launch` takes it explicitly now): focus
-        // order/marker facts are DPR-independent, and DPR 1 keeps the
-        // captured screenshots byte-comparable with this scenario's own
-        // baselines; the multi-DPR rendering matrix is `gold-journey`'s job.
-        let checkpoint = browser::launch(viewport.width, viewport.height, 1.0, &profile_dir)?;
-        let url = format!("{}/", server.base_url());
-        checkpoint.navigate(&url)?;
+    let outcome =
+        (|| -> Result<(Checkpoint, PageStatus, Vec<u8>, Readiness, Vec<String>), String> {
+            // DPR 1 (#198's `browser::launch` takes it explicitly now): focus
+            // order/marker facts are DPR-independent, and DPR 1 keeps the
+            // captured screenshots byte-comparable with this scenario's own
+            // baselines; the multi-DPR rendering matrix is `gold-journey`'s job.
+            let checkpoint = browser::launch(viewport.width, viewport.height, 1.0, &profile_dir)?;
+            let url = format!("{}/", server.base_url());
+            checkpoint.navigate(&url)?;
 
-        wait_for_screen(&checkpoint, "MainMenu", true)?;
-        send_command(
-            &checkpoint,
-            serde_json::json!({"cmd": "seedCombat", "seed": FIGHT_PALETTE_SEED}),
-        )?;
-        send_command(
-            &checkpoint,
-            serde_json::json!({"cmd": "pressButton", "button": "NewGame"}),
-        )?;
-        wait_for_screen(&checkpoint, "CharacterCreation", false)?;
-        send_command(
-            &checkpoint,
-            serde_json::json!({"cmd": "selectPreset", "preset": FIGHT_PALETTE_PRESET}),
-        )?;
-        if viewport.name == "desktop" {
-            desktop_fight_freeze::freeze(
-                &checkpoint,
-                |payload| send_command(&checkpoint, payload),
-                || {
-                    // #129: confirm lands on the town hub; enter the arena
-                    // via its primary action (state transitions don't need
-                    // the frozen virtual clock).
-                    send_command(
-                        &checkpoint,
-                        serde_json::json!({"cmd": "pressButton", "button": "ConfirmHero"}),
-                    )?;
-                    wait_for_screen(&checkpoint, "Town", false)?;
-                    send_command(
-                        &checkpoint,
-                        serde_json::json!({"cmd": "pressButton", "button": "TownArena"}),
-                    )
-                },
-            )?;
-        } else {
+            wait_for_screen(&checkpoint, "MainMenu", true)?;
             send_command(
                 &checkpoint,
-                serde_json::json!({"cmd": "pressButton", "button": "ConfirmHero"}),
-            )?;
-            // #129: the town hub sits between creation and the fight.
-            wait_for_screen(&checkpoint, "Town", false)?;
-            send_command(
-                &checkpoint,
-                serde_json::json!({"cmd": "pressButton", "button": "TownArena"}),
+                serde_json::json!({"cmd": "seedCombat", "seed": FIGHT_PALETTE_SEED}),
             )?;
             send_command(
                 &checkpoint,
-                serde_json::json!({"cmd": "setTimePaused", "paused": true}),
+                serde_json::json!({"cmd": "pressButton", "button": "NewGame"}),
             )?;
-        }
-
-        let (status, screenshot, readiness) = wait_for_readiness(&checkpoint, viewport)?;
-        let mut notes = Vec::new();
-        if readiness.reached_screen && readiness.stabilized {
+            wait_for_screen(&checkpoint, "CharacterCreation", false)?;
+            send_command(
+                &checkpoint,
+                serde_json::json!({"cmd": "selectPreset", "preset": FIGHT_PALETTE_PRESET}),
+            )?;
             if viewport.name == "desktop" {
-                exercise_desktop_focus(&checkpoint, viewport, &dir, &mut notes)?;
+                desktop_fight_freeze::freeze(
+                    &checkpoint,
+                    |payload| send_command(&checkpoint, payload),
+                    || {
+                        // #129: confirm lands on the town hub; enter the arena
+                        // via its primary action (state transitions don't need
+                        // the frozen virtual clock).
+                        send_command(
+                            &checkpoint,
+                            serde_json::json!({"cmd": "pressButton", "button": "ConfirmHero"}),
+                        )?;
+                        wait_for_screen(&checkpoint, "Town", false)?;
+                        send_command(
+                            &checkpoint,
+                            serde_json::json!({"cmd": "pressButton", "button": "TownArena"}),
+                        )
+                    },
+                )?;
             } else {
-                exercise_phone_focus(&checkpoint, viewport, &dir, &mut notes)?;
+                send_command(
+                    &checkpoint,
+                    serde_json::json!({"cmd": "pressButton", "button": "ConfirmHero"}),
+                )?;
+                // #129: the town hub sits between creation and the fight.
+                wait_for_screen(&checkpoint, "Town", false)?;
+                send_command(
+                    &checkpoint,
+                    serde_json::json!({"cmd": "pressButton", "button": "TownArena"}),
+                )?;
+                send_command(
+                    &checkpoint,
+                    serde_json::json!({"cmd": "setTimePaused", "paused": true}),
+                )?;
             }
-        }
 
-        let _ = send_command(
-            &checkpoint,
-            serde_json::json!({"cmd": "setTimePaused", "paused": false}),
-        );
+            let (status, screenshot, readiness) = wait_for_readiness(&checkpoint, viewport)?;
+            let mut notes = Vec::new();
+            if readiness.reached_screen && readiness.stabilized {
+                if viewport.name == "desktop" {
+                    exercise_desktop_focus(&checkpoint, viewport, &dir, &mut notes)?;
+                } else {
+                    exercise_phone_focus(&checkpoint, viewport, &dir, &mut notes)?;
+                }
+            }
 
-        Ok((status, screenshot, readiness, notes))
-    })();
+            let _ = send_command(
+                &checkpoint,
+                serde_json::json!({"cmd": "setTimePaused", "paused": false}),
+            );
 
-    let (status, screenshot, readiness, notes) = match outcome {
+            Ok((checkpoint, status, screenshot, readiness, notes))
+        })();
+
+    let (checkpoint, status, screenshot, readiness, notes) = match outcome {
         Ok(quad) => quad,
         Err(message) => {
             let _ = artifacts::write_artifact(&dir, "server.log", server.request_log().join("\n"));
@@ -549,6 +553,24 @@ fn run_viewport(
         }
     }
 
+    // Only now extend this same fresh session. The initial normal screenshot,
+    // assertions and baseline handling above are unchanged and already complete.
+    // New fixture PNGs are mandatory artifacts, never automatically baselines.
+    if let Err(message) = effects::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "effect-fixture-failure.png", png);
+        }
+        if let Ok(Some(raw)) =
+            checkpoint.eval_string(&format!("localStorage.getItem('{REVIEW_PALETTE_KEY}')"))
+        {
+            let _ = artifacts::write_artifact(&dir, "effect-fixture-facts.json", raw);
+        }
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] effect fixture"),
+            message,
+            dir,
+        ));
+    }
     Ok(())
 }
 

@@ -91,6 +91,8 @@
 //! dependency is added for the `review` feature at all.
 #![cfg(feature = "review")]
 
+mod effects;
+
 use bevy::input_focus::InputFocus;
 use bevy::prelude::*;
 use rand::SeedableRng;
@@ -207,6 +209,9 @@ pub enum ReviewCommand {
     SeedCombat {
         seed: u64,
     },
+    /// Static Guard/buff/movement-lock evidence, only in an empty, paused,
+    /// quiescent duel. No serialized definitions or gameplay ability input.
+    SeedEffectFixture,
     /// Replaces the campaign seed used to derive deterministic encounter
     /// identities. The ordinary run keeps [`CampaignSeed::default`]; this is
     /// an explicit review-only override applied before entering the fight.
@@ -992,6 +997,9 @@ struct PaletteSnapshot {
     /// Descriptor-driven keyboard/gamepad focus facts (#213), or `None` when
     /// nothing currently has focus (e.g. before the player has pressed Tab).
     focus: Option<FocusSnapshot>,
+    /// Read-only #162 facts in the same existing bridge; legacy consumers
+    /// ignore this additive field. Normal baseline capture stays first.
+    effects: Option<effects::EffectEvidenceSnapshot>,
 }
 
 /// Everything the `fight-palette-accessible` scenario (#213) needs to assert
@@ -1202,15 +1210,17 @@ fn publish_palette_state(
     input_focus: Res<InputFocus>,
     buttons: Query<(&ActionButton, &UiGlobalTransform, &ComputedNode)>,
     categories: Query<(&UiGlobalTransform, &ComputedNode), With<CategoryButton>>,
-    status_panels: Query<
-        (&UiGlobalTransform, &ComputedNode),
-        With<crate::combat::hud::FighterPanelRoot>,
-    >,
+    status_panels: Query<(
+        &crate::combat::hud::FighterPanelRoot,
+        &UiGlobalTransform,
+        &ComputedNode,
+    )>,
     log_panels: Query<(&UiGlobalTransform, &ComputedNode), With<LogPanelRoot>>,
     focus_action_buttons: FocusActionButton,
     focus_category_buttons: Query<(Entity, &CategoryButton, Option<&Outline>)>,
     reason_texts: Query<&Text, With<ActionCostOrReason>>,
     children_graph: Query<&Children>,
+    evidence: effects::EffectEvidence,
 ) {
     let Some(letterbox) = letterbox else {
         clear_palette();
@@ -1257,7 +1267,7 @@ fn publish_palette_state(
             .fold(f32::INFINITY, f32::min);
         let panel_rects: Vec<Rect> = status_panels
             .iter()
-            .map(|(transform, node)| logical_node_rect(transform, node))
+            .map(|(_, transform, node)| logical_node_rect(transform, node))
             .collect();
         let overlaps_status_panels = all_rects.iter().any(|target| {
             panel_rects
@@ -1317,11 +1327,36 @@ fn publish_palette_state(
         &children_graph,
     );
 
+    let layout = effects::EffectLayout {
+        mobile: viewport.is_mobile,
+        stage: TargetRect::from_rect(stage),
+        window: TargetRect::from_rect(Rect::from_corners(
+            Vec2::ZERO,
+            Vec2::new(viewport.width, viewport.height),
+        )),
+        palette: TargetRect::from_rect(extent),
+        panels: status_panels
+            .iter()
+            .map(|(panel, transform, node)| effects::EffectPanelFact {
+                side: format!("{:?}", panel.0),
+                rect: TargetRect::from_rect(logical_node_rect(transform, node)),
+            })
+            .collect(),
+        logs: log_panels
+            .iter()
+            .map(|(transform, node)| TargetRect::from_rect(logical_node_rect(transform, node)))
+            .collect(),
+        fighters: [
+            TargetRect::from_rect(fighter_readable_rect(positions.player_x, *letterbox)),
+            TargetRect::from_rect(fighter_readable_rect(positions.enemy_x, *letterbox)),
+        ],
+    };
     let snapshot = PaletteSnapshot {
         button_count,
         fits,
         phone,
         focus,
+        effects: evidence.capture(layout),
     };
     match serde_json::to_string(&snapshot) {
         Ok(json) => publish_palette(&json),
@@ -1606,6 +1641,9 @@ fn poll_review_commands(
     match serde_json::from_str::<ReviewCommand>(&raw) {
         Ok(ReviewCommand::SeedCombat { seed }) => {
             commands.insert_resource(CombatRng(ChaCha8Rng::seed_from_u64(seed)));
+        }
+        Ok(ReviewCommand::SeedEffectFixture) => {
+            commands.queue(effects::seed_fixture);
         }
         Ok(ReviewCommand::SeedCampaign { seed }) => campaign_seed.0 = seed,
         Ok(ReviewCommand::SelectPreset { preset }) => match parse_preset(&preset) {

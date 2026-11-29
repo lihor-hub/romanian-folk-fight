@@ -9,7 +9,9 @@ use rand::{Rng, RngExt as _};
 
 use crate::character::{Attributes, stats};
 
-use super::effects::{ActiveEffects, EffectError, EffectiveStats, GUARD, GUARD_ID, LifecycleEvent};
+use super::effects::{
+    ActionRestriction, ActiveEffects, EffectError, EffectiveStats, GUARD, GUARD_ID, LifecycleEvent,
+};
 use super::position::{CombatSide, DuelPositions, leap_distance, step_distance};
 
 /// Stamina cost of [`CombatAction::QuickStrike`].
@@ -72,6 +74,25 @@ pub enum CombatAction {
 }
 
 impl CombatAction {
+    /// Shared semantic gate for descriptors, input writers and the resolver.
+    /// Only the acting side's restrictions count; this query never advances it.
+    pub fn effect_restriction(
+        self,
+        effects: &ActiveEffects,
+        side: CombatSide,
+    ) -> Option<ActionRestriction> {
+        let restriction = match self {
+            Self::QuickStrike | Self::NormalStrike | Self::HeavyStrike => {
+                ActionRestriction::Strikes
+            }
+            Self::StepForward | Self::StepBack | Self::LeapForward => ActionRestriction::Movement,
+            Self::Block | Self::Rest => return None,
+        };
+        effects
+            .is_restricted(side, restriction)
+            .then_some(restriction)
+    }
+
     /// Stamina cost of the action — the single cost table shared by the
     /// resolver and the HUD (cost labels and button-enabled states). Rest
     /// costs nothing. Only strikes are ever rejected for lack of stamina;
@@ -233,6 +254,9 @@ pub fn resolve_action_positioned(
     rng: &mut impl Rng,
 ) -> Result<ActionResolution, EffectError> {
     let DuelContext { positions, effects } = context;
+    if let Some(restriction) = action.effect_restriction(effects, actor_side) {
+        return Err(EffectError::ActionRestricted(restriction));
+    }
     // A rejected strike passes the ECS turn, but is not an effect boundary.
     // Match the legacy stamina-before-reach check without consuming RNG.
     if matches!(
@@ -1516,6 +1540,152 @@ mod tests {
                 player.hp
             );
             assert!(player.hp > 0, "{}: survives the win", preset.name());
+        }
+    }
+
+    #[test]
+    fn effect_restricted_movement_is_rejected_without_advancing_or_spending() {
+        use crate::combat::effects::{ActionRestriction, Duration, EffectDefinition, EffectId};
+
+        for action in [
+            CombatAction::StepBack,
+            CombatAction::StepForward,
+            CombatAction::LeapForward,
+        ] {
+            let mut effects = ActiveEffects::default();
+            effects
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            effects
+                .apply(
+                    EffectDefinition {
+                        id: EffectId("fixture-movement-lock"),
+                        duration: Duration::Actions(2),
+                        restrictions: &[ActionRestriction::Movement],
+                        ..GUARD
+                    },
+                    CombatSide::Enemy,
+                    CombatSide::Player,
+                )
+                .unwrap();
+            let mut actor = fighter();
+            let mut target = fighter();
+            let mut positions = far_positions();
+            let mut rng = ChaCha8Rng::seed_from_u64(162);
+            let before = (actor, target, positions, effects.clone());
+            let word_position = rng.get_word_pos();
+            let result = resolve_action_positioned(
+                &mut actor,
+                &mut target,
+                action,
+                DuelContext {
+                    positions: &mut positions,
+                    effects: &mut effects,
+                },
+                CombatSide::Player,
+                &mut rng,
+            );
+            assert!(
+                result.is_err(),
+                "{action:?} must reject an active movement restriction"
+            );
+            assert_eq!(
+                (actor, target, positions, effects),
+                before,
+                "restriction rejection cannot mutate the duel or advance Guard/effect duration"
+            );
+            assert_eq!(rng.get_word_pos(), word_position);
+        }
+    }
+
+    #[test]
+    fn effect_restriction_gate_covers_only_its_action_class_and_acting_side() {
+        use crate::combat::effects::{ActionRestriction, Duration, EffectDefinition, EffectId};
+        use CombatAction::*;
+        let actions = [
+            QuickStrike,
+            NormalStrike,
+            HeavyStrike,
+            Block,
+            Rest,
+            StepForward,
+            StepBack,
+            LeapForward,
+        ];
+        for side in [CombatSide::Player, CombatSide::Enemy] {
+            for restricted_side in [CombatSide::Player, CombatSide::Enemy] {
+                for restriction in [ActionRestriction::Movement, ActionRestriction::Strikes] {
+                    for action in actions {
+                        let mut effects = ActiveEffects::default();
+                        effects.apply(GUARD, side, side).unwrap();
+                        let definition = EffectDefinition {
+                            id: EffectId("fixture-action-lock"),
+                            duration: Duration::Actions(2),
+                            restrictions: match restriction {
+                                ActionRestriction::Movement => &[ActionRestriction::Movement],
+                                ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                            },
+                            ..GUARD
+                        };
+                        effects
+                            .apply(definition, restricted_side, restricted_side)
+                            .unwrap();
+                        let mut actor = fighter();
+                        let mut target = fighter();
+                        let mut positions = far_positions();
+                        let mut rng = ChaCha8Rng::seed_from_u64(162);
+                        let expected_next = rng.clone().random_range(0..100u32);
+                        let word_position = rng.get_word_pos();
+                        let before = (actor, target, positions, effects.clone());
+                        let restricted = side == restricted_side
+                            && match restriction {
+                                ActionRestriction::Movement => {
+                                    matches!(action, StepForward | StepBack | LeapForward)
+                                }
+                                ActionRestriction::Strikes => {
+                                    matches!(action, QuickStrike | NormalStrike | HeavyStrike)
+                                }
+                            };
+                        let result = resolve_action_positioned(
+                            &mut actor,
+                            &mut target,
+                            action,
+                            DuelContext {
+                                positions: &mut positions,
+                                effects: &mut effects,
+                            },
+                            side,
+                            &mut rng,
+                        );
+                        if restricted {
+                            assert_eq!(
+                                result,
+                                Err(EffectError::ActionRestricted(restriction)),
+                                "{side:?}/{restricted_side:?}/{restriction:?}/{action:?}"
+                            );
+                            assert_eq!((actor, target, positions, effects), before);
+                            assert_eq!(rng.get_word_pos(), word_position);
+                            assert_eq!(rng.random_range(0..100u32), expected_next);
+                        } else {
+                            assert!(
+                                result.is_ok(),
+                                "an unrelated effect must not reject {side:?}/{restricted_side:?}/{restriction:?}/{action:?}"
+                            );
+                            if side != restricted_side {
+                                assert_eq!(
+                                    effects
+                                        .on(restricted_side)
+                                        .find(|effect| effect.definition.id == definition.id)
+                                        .unwrap()
+                                        .remaining,
+                                    Duration::Actions(2),
+                                    "opponent boundaries do not tick the restricted side"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

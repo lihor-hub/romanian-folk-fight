@@ -99,6 +99,21 @@ pub const GUARD: EffectDefinition = EffectDefinition {
     scope: EffectScope::FightLocal,
 };
 
+fn validate_definition(definition: EffectDefinition) -> Result<(), EffectError> {
+    if definition.id.0.is_empty()
+        || definition.duration == Duration::Actions(0)
+        || matches!(definition.stack, StackPolicy::Stack { max: 0 })
+        || definition.presentation.label.is_empty()
+        || definition.presentation.pictogram.is_empty()
+    {
+        return Err(EffectError::InvalidDefinition);
+    }
+    if definition.id == GUARD_ID && definition != GUARD {
+        return Err(EffectError::DefinitionConflict(definition.id));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveEffect {
     pub id: InstanceId,
@@ -131,7 +146,10 @@ pub enum LifecycleEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectError {
+    /// A combat command is covered by an active semantic restriction.
+    ActionRestricted(ActionRestriction),
     InvalidDefinition,
+    InvalidRestoration,
     DefinitionConflict(EffectId),
     Immune {
         effect: EffectId,
@@ -149,6 +167,25 @@ pub struct EffectiveStats {
     pub armor: i32,
 }
 
+/// State-only reconstruction record. Definitions come from trusted code, not
+/// from this data. The owner validates the complete checkpoint before publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectState {
+    pub id: InstanceId,
+    pub effect: EffectId,
+    pub source: CombatSide,
+    pub target: CombatSide,
+    pub remaining: Duration,
+    pub application_order: u64,
+    pub renewed_at: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectCheckpoint {
+    pub sequence: u64,
+    pub instances: Vec<EffectState>,
+}
+
 /// Opaque, consumed-once resolver token. Not exposed to presentation adapters.
 pub(super) struct ActionBoundary {
     target: CombatSide,
@@ -164,6 +201,137 @@ pub struct ActiveEffects {
 }
 
 impl ActiveEffects {
+    /// Read-only state projection; never exports executable definitions.
+    pub fn checkpoint(&self) -> EffectCheckpoint {
+        EffectCheckpoint {
+            sequence: self.sequence,
+            instances: self
+                .iter()
+                .map(|effect| EffectState {
+                    id: effect.id,
+                    effect: effect.definition.id,
+                    source: effect.source,
+                    target: effect.target,
+                    remaining: effect.remaining,
+                    application_order: effect.application_order,
+                    renewed_at: effect.renewed_at,
+                })
+                .collect(),
+        }
+    }
+
+    /// Reconstruct outside any in-progress action. Definition lookup is supplied
+    /// by trusted code; no serialized modifiers/policies can enter the owner.
+    /// Validation is atomic and no duration advances during reconstruction.
+    pub fn restore(
+        checkpoint: &EffectCheckpoint,
+        definitions: &[EffectDefinition],
+    ) -> Result<Self, EffectError> {
+        if checkpoint.sequence == u64::MAX {
+            return Err(EffectError::OrderExhausted);
+        }
+        // The trusted catalog bounds reconstruction by its declared stack caps
+        // on the two target sides. A serialized payload cannot raise this cap.
+        let mut capacity = 0usize;
+        for (index, definition) in definitions.iter().copied().enumerate() {
+            validate_definition(definition)?;
+            if definitions[..index]
+                .iter()
+                .any(|old| old.id == definition.id)
+            {
+                return Err(EffectError::DefinitionConflict(definition.id));
+            }
+            let max = match definition.stack {
+                StackPolicy::Stack { max } => max as usize,
+                StackPolicy::Refresh | StackPolicy::Replace => 1,
+            };
+            capacity = capacity
+                .checked_add(max.checked_mul(2).ok_or(EffectError::InvalidRestoration)?)
+                .ok_or(EffectError::InvalidRestoration)?;
+        }
+        if checkpoint.instances.len() > capacity {
+            return Err(EffectError::InvalidRestoration);
+        }
+        let mut restored = Self {
+            sequence: checkpoint.sequence,
+            instances: Vec::with_capacity(checkpoint.instances.len()),
+            definitions: definitions.to_vec(),
+        };
+        let mut last_order = 0;
+        for (index, state) in checkpoint.instances.iter().enumerate() {
+            let definition = definitions
+                .iter()
+                .copied()
+                .find(|definition| definition.id == state.effect)
+                .ok_or(EffectError::InvalidRestoration)?;
+            if state.application_order <= last_order
+                || state.id.0 != state.application_order
+                || state.renewed_at < state.application_order
+                || state.renewed_at > checkpoint.sequence
+                || (definition.stack != StackPolicy::Refresh
+                    && state.renewed_at != state.application_order)
+            {
+                return Err(EffectError::InvalidRestoration);
+            }
+            // One successful application/refresh owns one global operation.
+            // Only a record's own birth and renewal may name the same operation;
+            // gaps and renewals later than subsequent births remain legitimate.
+            if checkpoint.instances[..index].iter().any(|other| {
+                state.application_order == other.renewed_at
+                    || state.renewed_at == other.application_order
+                    || state.renewed_at == other.renewed_at
+            }) {
+                return Err(EffectError::InvalidRestoration);
+            }
+            match (state.remaining, definition.duration) {
+                (Duration::Actions(remaining), Duration::Actions(initial))
+                    if remaining > 0 && remaining <= initial => {}
+                (Duration::UntilRemoved, Duration::UntilRemoved) => {}
+                _ => return Err(EffectError::InvalidRestoration),
+            }
+            let max = match definition.stack {
+                StackPolicy::Stack { max } => max as usize,
+                StackPolicy::Refresh | StackPolicy::Replace => 1,
+            };
+            if restored
+                .on(state.target)
+                .filter(|effect| effect.definition.id == definition.id)
+                .count()
+                >= max
+            {
+                return Err(EffectError::StackLimit(definition.id));
+            }
+            restored.instances.push(ActiveEffect {
+                id: state.id,
+                definition,
+                source: state.source,
+                target: state.target,
+                remaining: state.remaining,
+                application_order: state.application_order,
+                renewed_at: state.renewed_at,
+            });
+            last_order = state.application_order;
+        }
+        // Immunity does not retroactively remove an older effect. It does
+        // prohibit applying/renewing that effect after this immunity began.
+        for effect in restored.iter() {
+            if let Some(immunity) = restored.on(effect.target).find(|other| {
+                other.id != effect.id
+                    && other
+                        .definition
+                        .grants_immunity
+                        .contains(&effect.definition.id)
+                    && effect.renewed_at >= other.application_order
+            }) {
+                return Err(EffectError::Immune {
+                    effect: effect.definition.id,
+                    granted_by: immunity.id,
+                });
+            }
+        }
+        Ok(restored)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ActiveEffect> {
         self.instances.iter()
     }
@@ -194,19 +362,11 @@ impl ActiveEffects {
         source: CombatSide,
         target: CombatSide,
     ) -> Result<Vec<LifecycleEvent>, EffectError> {
-        if definition.id.0.is_empty()
-            || definition.duration == Duration::Actions(0)
-            || matches!(definition.stack, StackPolicy::Stack { max: 0 })
-            || definition.presentation.label.is_empty()
-            || definition.presentation.pictogram.is_empty()
-        {
-            return Err(EffectError::InvalidDefinition);
-        }
-        if (definition.id == GUARD_ID && definition != GUARD)
-            || self
-                .definitions
-                .iter()
-                .any(|old| old.id == definition.id && *old != definition)
+        validate_definition(definition)?;
+        if self
+            .definitions
+            .iter()
+            .any(|old| old.id == definition.id && *old != definition)
         {
             return Err(EffectError::DefinitionConflict(definition.id));
         }
@@ -647,6 +807,245 @@ mod tests {
         );
         effects.cure(Player, negative.id).unwrap();
         assert_eq!(effects.effective_stats(Player, base).attributes.putere, 11);
+    }
+
+    #[test]
+    fn validated_restore_preserves_remaining_order_and_renewal_history() {
+        let definition = fixture("restore-fixture", StackPolicy::Refresh);
+        let stacked = EffectDefinition {
+            duration: Duration::Actions(3),
+            ..fixture("restore-stack", StackPolicy::Stack { max: 2 })
+        };
+        let checkpoint = EffectCheckpoint {
+            sequence: 8,
+            instances: vec![
+                EffectState {
+                    id: InstanceId(1),
+                    effect: definition.id,
+                    source: Enemy,
+                    target: Player,
+                    remaining: Duration::Actions(1),
+                    application_order: 1,
+                    renewed_at: 8,
+                },
+                EffectState {
+                    id: InstanceId(3),
+                    effect: stacked.id,
+                    source: Player,
+                    target: Player,
+                    remaining: Duration::Actions(2),
+                    application_order: 3,
+                    renewed_at: 3,
+                },
+                EffectState {
+                    id: InstanceId(4),
+                    effect: GUARD_ID,
+                    source: Enemy,
+                    target: Enemy,
+                    remaining: Duration::Actions(1),
+                    application_order: 4,
+                    renewed_at: 4,
+                },
+            ],
+        };
+        let mut restored =
+            ActiveEffects::restore(&checkpoint, &[definition, stacked, GUARD]).unwrap();
+        assert_eq!(
+            restored.checkpoint(),
+            checkpoint,
+            "initialization cannot reorder or tick effects"
+        );
+        let boundary = restored.action_boundary(Player);
+        restored.apply(GUARD, Player, Player).unwrap();
+        assert_eq!(
+            restored.on(Player).last().unwrap().id,
+            InstanceId(9),
+            "renewal sequence history must prevent reused IDs"
+        );
+        restored.advance(boundary);
+        assert_eq!(
+            restored
+                .on(Player)
+                .map(|effect| (effect.id, effect.remaining))
+                .collect::<Vec<_>>(),
+            vec![
+                (InstanceId(3), Duration::Actions(1)),
+                (InstanceId(9), Duration::Actions(1))
+            ]
+        );
+        assert_eq!(
+            restored.on(Enemy).next().unwrap().remaining,
+            Duration::Actions(1)
+        );
+    }
+
+    #[test]
+    fn restore_rejects_global_operation_collisions() {
+        let first = fixture("operation-first", StackPolicy::Refresh);
+        let other = fixture("operation-other", StackPolicy::Refresh);
+        for second in [first, other] {
+            let mut current = ActiveEffects::default();
+            current.apply(first, Player, Player).unwrap();
+            current.apply(second, Enemy, Enemy).unwrap();
+            let before = current.clone();
+            let checkpoint = current.checkpoint();
+            // Own renewal == birth is one operation, even for the same effect
+            // on opposite targets. Removed history need not be reconstructed.
+            assert_eq!(
+                ActiveEffects::restore(&checkpoint, &[first, other])
+                    .unwrap()
+                    .checkpoint(),
+                checkpoint
+            );
+            let mut with_gaps = checkpoint.clone();
+            with_gaps.sequence = 8;
+            with_gaps.instances[0].renewed_at = 6;
+            assert_eq!(
+                ActiveEffects::restore(&with_gaps, &[first, other])
+                    .unwrap()
+                    .checkpoint(),
+                with_gaps
+            );
+            for (name, renewal) in [("two renewals", 3), ("renewal versus another birth", 2)] {
+                let mut malformed = checkpoint.clone();
+                malformed.sequence = 3;
+                malformed.instances[0].renewed_at = renewal;
+                if renewal == 3 {
+                    malformed.instances[1].renewed_at = 3;
+                }
+                let replacement = ActiveEffects::restore(&malformed, &[first, other]);
+                let rejected = replacement == Err(EffectError::InvalidRestoration);
+                if let Ok(replacement) = replacement {
+                    current = replacement;
+                }
+                assert!(
+                    rejected,
+                    "{name}: {second:?} must not produce a replacement"
+                );
+                assert_eq!(
+                    current, before,
+                    "{name}: failed restore cannot partially replace owner"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejects_invalid_identity_order_lifetime_policy_and_sequence() {
+        let definition = fixture("restore-check", StackPolicy::Refresh);
+        let mut original = ActiveEffects::default();
+        original.apply(definition, Player, Player).unwrap();
+        original.apply(definition, Enemy, Enemy).unwrap();
+        let checkpoint = original.checkpoint();
+        type Mutation = fn(&mut EffectCheckpoint);
+        let invalid: &[(&str, Mutation)] = &[
+            ("zero id", |state| state.instances[0].id = InstanceId(0)),
+            ("duplicate id", |state| {
+                state.instances[1].id = state.instances[0].id
+            }),
+            ("zero order", |state| {
+                state.instances[0].application_order = 0
+            }),
+            ("duplicate order", |state| {
+                state.instances[1].application_order = 1
+            }),
+            ("reversed order", |state| state.instances.reverse()),
+            ("id not birth order", |state| {
+                state.instances[1].id = InstanceId(3)
+            }),
+            ("renewal before birth", |state| {
+                state.instances[1].renewed_at = 1
+            }),
+            ("renewal beyond sequence", |state| {
+                state.instances[1].renewed_at = 3
+            }),
+            ("stale sequence", |state| state.sequence = 1),
+            ("exhausted sequence", |state| state.sequence = u64::MAX),
+            ("expired instance", |state| {
+                state.instances[0].remaining = Duration::Actions(0)
+            }),
+            ("extended duration", |state| {
+                state.instances[0].remaining = Duration::Actions(3)
+            }),
+            ("duration kind", |state| {
+                state.instances[0].remaining = Duration::UntilRemoved
+            }),
+            ("unknown definition", |state| {
+                state.instances[0].effect = EffectId("unknown")
+            }),
+            ("refresh group duplicated", |state| {
+                state.instances[1].target = Player
+            }),
+        ];
+        for (name, mutate) in invalid {
+            let mut malformed = checkpoint.clone();
+            mutate(&mut malformed);
+            assert!(
+                ActiveEffects::restore(&malformed, &[definition]).is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                original.checkpoint(),
+                checkpoint,
+                "failed initialization must not publish partial state"
+            );
+        }
+        assert!(ActiveEffects::restore(&checkpoint, &[definition, definition]).is_err());
+        assert!(
+            ActiveEffects::restore(
+                &EffectCheckpoint::default(),
+                &[EffectDefinition {
+                    duration: Duration::Actions(2),
+                    ..GUARD
+                }]
+            )
+            .is_err()
+        );
+        let stacked = EffectDefinition {
+            stack: StackPolicy::Stack { max: 1 },
+            ..definition
+        };
+        let mut forged = checkpoint.clone();
+        forged.instances[1].target = Player;
+        assert_eq!(
+            ActiveEffects::restore(&forged, &[stacked]),
+            Err(EffectError::StackLimit(definition.id))
+        );
+        forged.instances[1].target = Enemy;
+        forged.instances[0].renewed_at = 2;
+        assert_eq!(
+            ActiveEffects::restore(&forged, &[stacked]),
+            Err(EffectError::InvalidRestoration)
+        );
+    }
+
+    #[test]
+    fn restore_respects_existing_immunity_without_retroactive_removal() {
+        let effect = fixture("restore-protected", StackPolicy::Refresh);
+        let immunity = EffectDefinition {
+            grants_immunity: &[EffectId("restore-protected")],
+            ..fixture("restore-immunity", StackPolicy::Refresh)
+        };
+        let mut original = ActiveEffects::default();
+        original.apply(effect, Player, Player).unwrap();
+        original.apply(immunity, Enemy, Player).unwrap();
+        let checkpoint = original.checkpoint();
+        assert_eq!(
+            ActiveEffects::restore(&checkpoint, &[effect, immunity])
+                .unwrap()
+                .checkpoint(),
+            checkpoint
+        );
+        let mut forged = checkpoint;
+        forged.sequence = 3;
+        forged.instances[0].renewed_at = 3;
+        assert_eq!(
+            ActiveEffects::restore(&forged, &[effect, immunity]),
+            Err(EffectError::Immune {
+                effect: effect.id,
+                granted_by: InstanceId(2)
+            })
+        );
     }
 
     #[test]
