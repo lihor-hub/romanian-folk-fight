@@ -80,13 +80,11 @@ pub(crate) fn world_point_for_screen_point(screen: Vec2, letterbox: LetterboxRec
 /// [`super::PreviewCamera`](crate::core::PreviewCamera)'s own full-window
 /// projection instead (see [`preview_world_point_for_screen_point`] and its
 /// test-only inverse [`screen_point_for_preview_world_point`]), so this
-/// letterbox-specific forward projection is now exclusively the `review`
-/// seam's.
+/// letterbox-specific forward projection serves the production desktop
+/// action-palette fitter's fighter/obstacle comparisons and the review seam.
 ///
-/// `#[cfg(feature = "review")]` rather than plain `pub(crate)` since nothing
-/// in an ordinary `cargo build`/`trunk build --release`/`cargo test` needs
-/// the letterboxed forward projection -- only the review seam does.
-#[cfg(feature = "review")]
+/// Crate-private in ordinary builds as well: the desktop fitter must use the
+/// same canonical projection without requiring review telemetry.
 pub(crate) fn screen_point_for_world_point(world: Vec2, letterbox: LetterboxRect) -> Vec2 {
     let zoom = letterbox_zoom(letterbox);
     letterbox.position

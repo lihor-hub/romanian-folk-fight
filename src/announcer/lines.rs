@@ -30,6 +30,8 @@ pub enum LineKey {
     Blocked,
     /// The actor stepped or leapt to a new arena position.
     Moved,
+    /// The actor shoved the opponent, possibly held at the arena wall.
+    Shoved,
     /// The actor raised a guard.
     Guarded,
     /// The actor rested for `{amount}` stamina.
@@ -44,7 +46,7 @@ pub enum LineKey {
 
 impl LineKey {
     /// Every key, for coverage tests and per-key bookkeeping.
-    pub const ALL: [LineKey; 13] = [
+    pub const ALL: [LineKey; 14] = [
         LineKey::FightStart,
         LineKey::BossIntro,
         LineKey::Missed,
@@ -53,6 +55,7 @@ impl LineKey {
         LineKey::Crit,
         LineKey::Blocked,
         LineKey::Moved,
+        LineKey::Shoved,
         LineKey::Guarded,
         LineKey::Rested,
         LineKey::OutOfStamina,
@@ -128,6 +131,13 @@ pub const fn pool(key: LineKey) -> &'static [&'static str] {
             "Cu pași de voinic, {actor} își caută locul potrivit în arenă.",
             "{actor} se mișcă sprinten, ca flăcăul când se deschide hora.",
             "{actor} își mută pasul; nici la horă nu stă lumea pe loc!",
+        ],
+        LineKey::Shoved => &[
+            "{actor} îl îmbrâncește pe {opponent}: probă de voinicie, fără daune!",
+            "Îmbrâncire de la {actor}! {opponent} simte presiunea horei.",
+            "{actor} încearcă să-i facă loc lui {opponent}, ca la târg.",
+            "Cu braț de voinic, {actor} îl îmbrâncește pe {opponent}.",
+            "{actor} pune umărul: îmbrâncire pentru {opponent}, nu lovitură!",
         ],
         LineKey::Guarded => &[
             "{actor} ridică garda cum ridică gospodarul gardul: temeinic.",

@@ -65,6 +65,7 @@
 use std::time::{Duration, Instant};
 
 mod effects;
+mod shove;
 mod strikes;
 
 use crate::web_smoke::browser::{self, Checkpoint, PageStatus};
@@ -84,16 +85,14 @@ const REVIEW_SCREEN_KEY: &str = "rff_review_screen_v1";
 /// the fight HUD's action bar is up. Mirrors `crate::review::REVIEW_PALETTE_KEY`.
 const REVIEW_PALETTE_KEY: &str = "rff_review_palette_v1";
 
-/// Fixed combat seed, kept only for reproducibility (this scenario never
-/// autoplays or resolves the duel — every assertion happens at a fresh fight
-/// start, before either fighter has acted, which is exactly when
-/// `step-forward`/`leap-forward` are naturally disabled by the starting
-/// distance).
+/// Fixed reproducible seed. Original normal baselines and #130/#162 proofs
+/// remain at fresh fight start. Only the LAST phone shove proof performs
+/// three real Rest/reply pairs and one shove, without resetting this seed.
 const FIGHT_PALETTE_SEED: u64 = 20;
 /// `HeroPreset::Voinicul`'s exact display name (see `creation::draft::HeroPreset::name`).
 const FIGHT_PALETTE_PRESET: &str = "Voinicul";
 
-/// The eight current combat actions in the desktop command banner's group
+/// The nine current combat actions in the desktop command banner's group
 /// order (`combat::action_palette::BANNER_CATEGORY_ORDER`, combat redesign
 /// §3: strikes, movement, defense, recovery) — the exact keyboard tab order
 /// the desktop banner must produce. A future action added to
@@ -109,6 +108,7 @@ const EXPECTED_DESKTOP_TAB_ORDER: &[&str] = &[
     "leap-forward",
     "step-back",
     "block",
+    "imbrancire",
     "rest",
 ];
 
@@ -585,6 +585,18 @@ fn run_viewport(
         }
         return Err(SmokeError::scenario(
             format!("web-smoke {SCENARIO}[{checkpoint_name}] effect fixture"),
+            message,
+            dir,
+        ));
+    }
+    // Always last: original normal baseline, #130 and #162 remain strict/first.
+    if let Err(message) = shove::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "shove-failure.png", png);
+        }
+        let _ = artifacts::write_artifact(&dir, "shove-failure.log", &message);
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] shove"),
             message,
             dir,
         ));

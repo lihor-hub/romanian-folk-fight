@@ -283,6 +283,7 @@ They are dedicated to the public domain (**CC0 1.0**,
 | `ui/pictograms/normal-strike.png` | Normal strike: straight punch | self-generated | CC0 1.0 |
 | `ui/pictograms/heavy-strike.png` | Heavy strike: downward club arc | self-generated | CC0 1.0 |
 | `ui/pictograms/block.png` | Block: pointed shield | self-generated | CC0 1.0 |
+| `ui/pictograms/imbrancire.png` | Îmbrâncire: byte-identical reuse of the step-forward footprint and arrow | self-generated; reused `step-forward.png` | CC0 1.0 |
 | `ui/pictograms/rest.png` | Rest: steaming bowl | self-generated | CC0 1.0 |
 | `ui/pictograms/step-forward.png` | Step forward: footprint and arrow | self-generated | CC0 1.0 |
 | `ui/pictograms/step-back.png` | Step back: mirrored footprint and arrow | self-generated | CC0 1.0 |

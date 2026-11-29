@@ -54,24 +54,24 @@ pub type ActionId = &'static str;
 /// redesign §3) renders one labeled group per category in its own decision
 /// order, phone's disclosure strip (#199) one category button per non-empty
 /// category in [`CATEGORY_ORDER`]. Future registrations (#199/#213: ranged
-/// attacks join `Strikes`; taunt/shove, spells, and consumables join
-/// `Special`) land in their declared group automatically.
+/// attacks join `Strikes`; taunt, spells, and consumables join `Special`)
+/// land in their declared group automatically; shove reuses `Defense`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionCategory {
     /// Damage actions: quick/heavy strike today, ranged attacks later.
     Strikes,
-    /// Guard/mitigation actions: block.
+    /// Defensive actions: block and Îmbrâncire (a movement-restricted shove).
     Defense,
     /// Distance-changing actions: step forward/back, leap forward.
     Movement,
     /// Recovery and non-damage utility: rest.
     Utility,
-    /// Reserved for later registrations: taunt/shove, spells, consumables.
+    /// Reserved for later registrations: taunt, spells, consumables.
     Special,
 }
 
 /// One resource an action can cost (or restore). Only [`ActionCost::Stamina`]
-/// and [`ActionCost::Restore`] are used by the current eight actions
+/// and [`ActionCost::Restore`] are used by the current nine actions
 /// (movement costs [`ActionCost::None`] — a position change, not a resource
 /// spend); [`ActionCost::Mana`]/[`ActionCost::Item`] exist so a later spell
 /// or consumable (#199/#213) can register without extending this enum.
@@ -167,7 +167,7 @@ impl ActionDescriptor {
 /// LeapForward / StepBack order (both advances before the retreat), then
 /// block and rest. Within each [`ActionCategory`], grouping consumers keep
 /// this relative order.
-pub const ALL_ACTIONS: [CombatAction; 8] = [
+pub const ALL_ACTIONS: [CombatAction; 9] = [
     CombatAction::QuickStrike,
     CombatAction::NormalStrike,
     CombatAction::HeavyStrike,
@@ -176,6 +176,7 @@ pub const ALL_ACTIONS: [CombatAction; 8] = [
     CombatAction::StepForward,
     CombatAction::LeapForward,
     CombatAction::StepBack,
+    CombatAction::Imbrancire,
 ];
 
 /// Everything [`generate_action_descriptors`] needs to derive every
@@ -259,6 +260,7 @@ pub fn action_label(action: CombatAction) -> &'static str {
         CombatAction::StepForward => "Pas înainte",
         CombatAction::StepBack => "Pas înapoi",
         CombatAction::LeapForward => "Salt înainte",
+        CombatAction::Imbrancire => "Îmbrâncire",
     }
 }
 
@@ -279,6 +281,7 @@ pub fn action_id(action: CombatAction) -> ActionId {
         CombatAction::StepForward => "step-forward",
         CombatAction::StepBack => "step-back",
         CombatAction::LeapForward => "leap-forward",
+        CombatAction::Imbrancire => "imbrancire",
     }
 }
 
@@ -288,7 +291,7 @@ pub fn action_category(action: CombatAction) -> ActionCategory {
         CombatAction::QuickStrike | CombatAction::NormalStrike | CombatAction::HeavyStrike => {
             ActionCategory::Strikes
         }
-        CombatAction::Block => ActionCategory::Defense,
+        CombatAction::Block | CombatAction::Imbrancire => ActionCategory::Defense,
         CombatAction::Rest => ActionCategory::Utility,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCategory::Movement
@@ -304,7 +307,8 @@ pub fn action_cost(action: CombatAction) -> ActionCost {
         CombatAction::QuickStrike
         | CombatAction::NormalStrike
         | CombatAction::HeavyStrike
-        | CombatAction::Block => ActionCost::Stamina(action.stamina_cost()),
+        | CombatAction::Block
+        | CombatAction::Imbrancire => ActionCost::Stamina(action.stamina_cost()),
         CombatAction::Rest => ActionCost::Restore(REST_RESTORE),
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCost::None
@@ -326,6 +330,7 @@ fn position_legal(action: CombatAction, separation: f32, wall_pinned: bool) -> b
         CombatAction::QuickStrike | CombatAction::NormalStrike | CombatAction::HeavyStrike => {
             in_melee_reach(separation)
         }
+        CombatAction::Imbrancire => super::engine::shove_rejection(separation, i32::MAX).is_none(),
         CombatAction::Block | CombatAction::Rest => true,
         CombatAction::StepForward | CombatAction::LeapForward => separation > MIN_SEPARATION,
         CombatAction::StepBack => separation < MAX_SEPARATION && !wall_pinned,
@@ -430,7 +435,7 @@ fn hit_chance(action: CombatAction, attacker: &Attributes, defender: &Attributes
             defender,
             HEAVY_STRIKE_BASE_HIT,
         )),
-        CombatAction::Block | CombatAction::Rest => None,
+        CombatAction::Block | CombatAction::Rest | CombatAction::Imbrancire => None,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => None,
     }
 }
@@ -526,6 +531,15 @@ pub fn action_disabled_reason(
                 ));
             }
             None
+        }
+        CombatAction::Imbrancire => {
+            use super::engine::{ShoveRejection, shove_rejection};
+            shove_rejection(separation, stamina).map(|reason| match reason {
+                ShoveRejection::OutOfReach => "Prea departe pentru îmbrâncire.".into(),
+                ShoveRejection::OutOfStamina => {
+                    format!("Stamina insuficientă (nevoie {}).", action.stamina_cost())
+                }
+            })
         }
         CombatAction::Block | CombatAction::Rest => None,
         CombatAction::StepForward | CombatAction::LeapForward => {
@@ -743,7 +757,13 @@ mod tests {
             ..base
         });
         for (descriptor, unchanged) in actual.iter().zip(&baseline) {
-            if descriptor.category == ActionCategory::Movement {
+            if matches!(
+                descriptor.intent,
+                CombatAction::StepForward
+                    | CombatAction::StepBack
+                    | CombatAction::LeapForward
+                    | CombatAction::Imbrancire
+            ) {
                 assert!(
                     !descriptor.enabled,
                     "{} must respect movement lock",
@@ -894,9 +914,9 @@ mod tests {
     }
 
     #[test]
-    fn generate_action_descriptors_produces_all_eight_current_actions() {
+    fn generate_action_descriptors_produces_all_nine_current_actions() {
         let descriptors = generate_action_descriptors(&ctx(PLAYER_TURN, 50));
-        assert_eq!(descriptors.len(), 8);
+        assert_eq!(descriptors.len(), 9);
         for action in ALL_ACTIONS {
             assert!(
                 descriptors.iter().any(|d| d.intent == action),
@@ -913,12 +933,72 @@ mod tests {
     }
 
     #[test]
+    fn shove_descriptor_is_defense_but_shares_movement_legality_without_hit_roll() {
+        let descriptor = descriptor_for(CombatAction::Imbrancire, &ctx(PLAYER_TURN, 8));
+        assert_eq!(descriptor.id, "imbrancire");
+        assert_eq!(descriptor.pictogram_id, descriptor.id);
+        assert_eq!(descriptor.label, "Îmbrâncire");
+        assert_eq!(descriptor.category, ActionCategory::Defense);
+        assert_eq!(descriptor.cost, ActionCost::Stamina(8));
+        assert_eq!(descriptor.sublabel(), "-8 stamina");
+        assert_eq!(descriptor.hit_chance, None);
+        assert!(descriptor.enabled && descriptor.position_legal);
+        fn reason(gap: f32, stamina: i32, effects: Option<&ActiveEffects>) -> Option<String> {
+            action_disabled_reason(
+                &PLAYER_TURN,
+                gap,
+                false,
+                stamina,
+                false,
+                CombatAction::Imbrancire,
+                effects,
+            )
+        }
+        assert_eq!(
+            reason(140.001, 7, None).as_deref(),
+            Some("Prea departe pentru îmbrâncire.")
+        );
+        assert_eq!(
+            reason(140.0, 7, None).as_deref(),
+            Some("Stamina insuficientă (nevoie 8).")
+        );
+        assert_eq!(reason(140.0, 8, None), None);
+        assert_eq!(reason(140.0, 9, None), None);
+        let mut effects = ActiveEffects::default();
+        let definition = super::super::effects::EffectDefinition {
+            id: super::super::effects::EffectId("shove-descriptor-strike-lock"),
+            restrictions: &[ActionRestriction::Strikes],
+            ..super::super::effects::GUARD
+        };
+        effects
+            .apply(definition, CombatSide::Enemy, CombatSide::Player)
+            .unwrap();
+        assert_eq!(
+            reason(140.0, 8, Some(&effects)),
+            None,
+            "strikes-only lock is not positional lock"
+        );
+        effects
+            .apply(
+                super::super::effect_adapters::fixtures::FIGHT_DEBUFF,
+                CombatSide::Enemy,
+                CombatSide::Player,
+            )
+            .unwrap();
+        assert_eq!(
+            reason(140.001, 7, Some(&effects)).as_deref(),
+            Some(EFFECT_MOVEMENT_DISABLED_REASON)
+        );
+    }
+
+    #[test]
     fn categories_match_the_documented_vocabulary() {
         let cases = [
             (CombatAction::QuickStrike, ActionCategory::Strikes),
             (CombatAction::NormalStrike, ActionCategory::Strikes),
             (CombatAction::HeavyStrike, ActionCategory::Strikes),
             (CombatAction::Block, ActionCategory::Defense),
+            (CombatAction::Imbrancire, ActionCategory::Defense),
             (CombatAction::Rest, ActionCategory::Utility),
             (CombatAction::StepForward, ActionCategory::Movement),
             (CombatAction::StepBack, ActionCategory::Movement),
@@ -1584,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn group_by_category_yields_at_most_four_groups_for_the_eight_real_actions() {
+    fn group_by_category_yields_at_most_four_groups_for_the_nine_real_actions() {
         let descriptors = generate_action_descriptors(&ctx(PLAYER_TURN, 50));
         let groups = group_by_category(&descriptors);
         assert!(
@@ -1597,7 +1677,7 @@ mod tests {
                 .iter()
                 .map(|(_, members)| members.len())
                 .sum::<usize>(),
-            8,
+            9,
             "every descriptor must land in exactly one group"
         );
     }
@@ -1614,7 +1694,7 @@ mod tests {
             sizes,
             vec![
                 (ActionCategory::Strikes, 3),
-                (ActionCategory::Defense, 1),
+                (ActionCategory::Defense, 2),
                 (ActionCategory::Movement, 3),
                 (ActionCategory::Utility, 1),
             ],

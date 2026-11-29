@@ -98,7 +98,7 @@ const EXPECTED_CATEGORIES: &[(&str, &[&str])] = &[
         "strikes",
         &["heavy-strike", "normal-strike", "quick-strike"],
     ),
-    ("defense", &["block"]),
+    ("defense", &["block", "imbrancire"]),
     ("movement", &["leap-forward", "step-back", "step-forward"]),
     ("utility", &["rest"]),
 ];

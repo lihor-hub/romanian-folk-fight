@@ -170,7 +170,7 @@ impl Sfx {
 /// Total mapping from combat events to sounds: every variant plays something.
 pub fn sfx_for(event: CombatEvent) -> Sfx {
     match event {
-        CombatEvent::Missed | CombatEvent::Moved { .. } => Sfx::Whoosh,
+        CombatEvent::Missed | CombatEvent::Moved { .. } | CombatEvent::Shoved { .. } => Sfx::Whoosh,
         CombatEvent::OutOfReach => Sfx::Fail,
         CombatEvent::Hit { .. } => Sfx::Hit,
         CombatEvent::Crit { .. } => Sfx::Crit,
@@ -552,6 +552,18 @@ mod tests {
                 CombatEvent::Moved {
                     from: far_positions(),
                     to: near_positions(),
+                },
+                Sfx::Whoosh,
+            ),
+            (
+                CombatEvent::Shoved {
+                    source: crate::combat::CombatSide::Player,
+                    target: crate::combat::CombatSide::Enemy,
+                    from: near_positions(),
+                    to: crate::combat::position::DuelPositions {
+                        enemy_x: 220.0,
+                        ..near_positions()
+                    },
                 },
                 Sfx::Whoosh,
             ),

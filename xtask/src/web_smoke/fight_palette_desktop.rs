@@ -83,7 +83,7 @@ const FIGHT_PALETTE_PRESET: &str = "Voinicul";
 /// scenario asserts exactly this many buttons render, so a future action
 /// added to that array (without also updating this constant) fails loudly
 /// here instead of silently under-testing the palette.
-const EXPECTED_BUTTON_COUNT: usize = 8;
+const EXPECTED_BUTTON_COUNT: usize = 9;
 
 const BASE_REQUIRED_ASSETS: &[(&str, &str)] = &[
     (

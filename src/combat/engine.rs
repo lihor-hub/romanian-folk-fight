@@ -12,7 +12,9 @@ use crate::character::{Attributes, stats};
 use super::effects::{
     ActionRestriction, ActiveEffects, EffectError, EffectiveStats, GUARD, GUARD_ID, LifecycleEvent,
 };
-use super::position::{CombatSide, DuelPositions, leap_distance, step_distance};
+use super::position::{
+    CombatSide, DuelPositions, MELEE_REACH, STEP_DISTANCE, leap_distance, step_distance,
+};
 
 /// Stamina cost of [`CombatAction::QuickStrike`]. #130 balances the three
 /// tiers' exact level-one, unequipped expected damage per stamina.
@@ -23,6 +25,12 @@ pub const NORMAL_STRIKE_COST: i32 = 9;
 pub const HEAVY_STRIKE_COST: i32 = 11;
 /// Stamina cost of [`CombatAction::Block`].
 pub const BLOCK_COST: i32 = 3;
+/// Always-land positional counterplay, deliberately between Quick7 and Normal9.
+pub const SHOVE_COST: i32 = 8;
+/// Maximum continuous world-unit separation for a shove.
+pub const SHOVE_REACH: f32 = MELEE_REACH;
+/// Fixed forced displacement, independent of the actor's agility.
+pub const SHOVE_DISTANCE: f32 = STEP_DISTANCE;
 /// Stamina restored by [`CombatAction::Rest`], capped at max stamina.
 pub const REST_RESTORE: i32 = 20;
 /// Base hit chance in percent for [`CombatAction::QuickStrike`].
@@ -72,6 +80,8 @@ pub enum CombatAction {
     /// forward, clamped at [`super::position::MIN_SEPARATION`] — always
     /// strictly more ground than the actor's own step (#160).
     LeapForward,
+    /// Always-land, no-damage push; cancels the target's canonical Guard.
+    Imbrancire,
 }
 
 impl CombatAction {
@@ -86,7 +96,9 @@ impl CombatAction {
             Self::QuickStrike | Self::NormalStrike | Self::HeavyStrike => {
                 ActionRestriction::Strikes
             }
-            Self::StepForward | Self::StepBack | Self::LeapForward => ActionRestriction::Movement,
+            Self::StepForward | Self::StepBack | Self::LeapForward | Self::Imbrancire => {
+                ActionRestriction::Movement
+            }
             Self::Block | Self::Rest => return None,
         };
         effects
@@ -96,7 +108,7 @@ impl CombatAction {
 
     /// Stamina cost of the action — the single cost table shared by the
     /// resolver and the HUD (cost labels and button-enabled states). Rest
-    /// costs nothing. Only strikes are ever rejected for lack of stamina;
+    /// costs nothing. Strikes and shove require their full cost;
     /// [`resolve_action`] saturates the block cost at zero instead.
     pub fn stamina_cost(self) -> i32 {
         match self {
@@ -104,8 +116,40 @@ impl CombatAction {
             Self::NormalStrike => NORMAL_STRIKE_COST,
             Self::HeavyStrike => HEAVY_STRIKE_COST,
             Self::Block => BLOCK_COST,
+            Self::Imbrancire => SHOVE_COST,
             Self::Rest | Self::StepForward | Self::StepBack | Self::LeapForward => 0,
         }
+    }
+}
+
+/// Unavailable shove commands are inert, unlike legacy strike rejections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShoveRejection {
+    OutOfReach,
+    OutOfStamina,
+}
+
+/// Engine failures keep effect-owner diagnostics separate from action legality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionError {
+    Effect(EffectError),
+    ShoveUnavailable(ShoveRejection),
+}
+
+impl From<EffectError> for ActionError {
+    fn from(error: EffectError) -> Self {
+        Self::Effect(error)
+    }
+}
+
+/// Shared ordered reach-before-cost query. Never mutates duel state or RNG.
+pub fn shove_rejection(separation: f32, stamina: i32) -> Option<ShoveRejection> {
+    if !separation.is_finite() || !(0.0..=SHOVE_REACH).contains(&separation) {
+        Some(ShoveRejection::OutOfReach)
+    } else if stamina < SHOVE_COST {
+        Some(ShoveRejection::OutOfStamina)
+    } else {
+        None
     }
 }
 
@@ -191,6 +235,13 @@ pub enum CombatEvent {
         /// Both fighters' authoritative positions after the movement.
         to: DuelPositions,
     },
+    /// One authoritative forced displacement, including partial/zero at a wall.
+    Shoved {
+        source: CombatSide,
+        target: CombatSide,
+        from: DuelPositions,
+        to: DuelPositions,
+    },
     /// A strike was rejected because the actor lacked the stamina; no state
     /// changed.
     OutOfStamina,
@@ -219,7 +270,7 @@ pub fn resolve_action(
     action: CombatAction,
     effects: &mut ActiveEffects,
     rng: &mut impl Rng,
-) -> Result<ActionResolution, EffectError> {
+) -> Result<ActionResolution, ActionError> {
     let mut positions = DuelPositions::starting();
     resolve_action_positioned(
         actor,
@@ -238,13 +289,14 @@ pub fn resolve_action(
 /// positions. `actor_side` names which of the two [`DuelPositions`] xs the
 /// actor owns; everything else about resolution is side-symmetric.
 ///
-/// All actions except insufficient-stamina strikes count as resolved lifecycle
+/// All accepted actions except insufficient-stamina strikes count as lifecycle
 /// boundaries: misses, out-of-reach strikes, zero-gain Rest and clamped movement
 /// included. The actor's old Guard expires at resolution end; incoming hits do
 /// not consume the target's Guard. Block's renewal skips that boundary.
 ///
-/// Stamina rejection takes precedence over reach. Effect application errors
-/// reject before changing pools, positions or RNG. Combat and lifecycle event
+/// Legacy strikes reject stamina before reach and still pass the ECS turn.
+/// Shove checks restriction, reach, then stamina; any rejection is fully inert.
+/// Effect errors also reject before pools, positions or RNG. Combat and lifecycle event
 /// channels stay separate.
 pub fn resolve_action_positioned(
     actor: &mut FighterState,
@@ -253,10 +305,15 @@ pub fn resolve_action_positioned(
     context: DuelContext<'_>,
     actor_side: CombatSide,
     rng: &mut impl Rng,
-) -> Result<ActionResolution, EffectError> {
+) -> Result<ActionResolution, ActionError> {
     let DuelContext { positions, effects } = context;
     if let Some(restriction) = action.effect_restriction(effects, actor_side) {
-        return Err(EffectError::ActionRestricted(restriction));
+        return Err(EffectError::ActionRestricted(restriction).into());
+    }
+    if action == CombatAction::Imbrancire
+        && let Some(reason) = shove_rejection(positions.separation(), actor.stamina)
+    {
+        return Err(ActionError::ShoveUnavailable(reason));
     }
     // A rejected strike passes the ECS turn, but is not an effect boundary.
     // Match the legacy stamina-before-reach check without consuming RNG.
@@ -313,6 +370,9 @@ pub fn resolve_action_positioned(
     actor.stamina = projected_actor.stamina;
     target.hp = projected_target.hp;
     target.stamina = projected_target.stamina;
+    if action == CombatAction::Imbrancire {
+        lifecycle.extend(effects.cancel_guard(actor_side.opponent()));
+    }
     lifecycle.extend(effects.advance(boundary));
     Ok(ActionResolution { combat, lifecycle })
 }
@@ -360,6 +420,22 @@ fn resolve_projected_action(
             conditions,
             rng,
         ),
+        CombatAction::Imbrancire => {
+            let from = *positions;
+            let target_side = actor_side.opponent();
+            let delta = match target_side {
+                CombatSide::Player => -SHOVE_DISTANCE,
+                CombatSide::Enemy => SHOVE_DISTANCE,
+            };
+            positions.displace_target(target_side, delta);
+            actor.stamina -= SHOVE_COST;
+            vec![CombatEvent::Shoved {
+                source: actor_side,
+                target: target_side,
+                from,
+                to: *positions,
+            }]
+        }
         CombatAction::Block => {
             // Blocking is always available; the cost saturates at 0 so a
             // spent fighter is never left without a defensive option.
@@ -476,6 +552,7 @@ pub(super) fn roll(rng: &mut impl Rng, percent: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod shove;
     use super::*;
     use crate::character::stats::{CRIT_PERCENT_CAP, HIT_PERCENT_MAX, HIT_PERCENT_MIN};
     use crate::combat::position::{ARENA_BOUNDS, MAX_SEPARATION, MIN_SEPARATION, STEP_DISTANCE};
@@ -1870,7 +1947,9 @@ mod tests {
                         if restricted {
                             assert_eq!(
                                 result,
-                                Err(EffectError::ActionRestricted(restriction)),
+                                Err(ActionError::Effect(EffectError::ActionRestricted(
+                                    restriction
+                                ))),
                                 "{side:?}/{restricted_side:?}/{restriction:?}/{action:?}"
                             );
                             assert_eq!((actor, target, positions, effects), before);
@@ -1946,10 +2025,10 @@ mod tests {
         );
         assert_eq!(
             result,
-            Err(EffectError::Immune {
+            Err(ActionError::Effect(EffectError::Immune {
                 effect: GUARD_ID,
                 granted_by: super::super::effects::InstanceId(2)
-            })
+            }))
         );
         assert_eq!(
             (actor, target, positions, effects),
