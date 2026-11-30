@@ -1,7 +1,7 @@
 //! Dynamic same-entity resize regression; unsupported tiny sizes are NOT made usable.
 use super::*;
 
-fn resize_desktop(app: &mut App, height: f32) {
+pub(super) fn resize_desktop(app: &mut App, height: f32) {
     // Feed the existing headless camera/UI pipeline new external geometry.
     // Desktop width never crosses the breakpoint; use the production 4:3
     // letterbox calculation (including horizontal bars), not banner geometry.
@@ -64,7 +64,7 @@ fn shove_desktop_collapse_then_grow_recovers_same_entities_and_focus() {
         .single(app.world())
         .unwrap();
     let actions = action_entities(&mut app);
-    assert_eq!(actions.len(), 9);
+    assert_eq!(actions.len(), 10);
     tab(&mut app); // pause
     for _ in 0..9 {
         tab(&mut app);
@@ -138,7 +138,7 @@ fn shove_desktop_collapse_then_grow_recovers_same_entities_and_focus() {
         assert!(contains(stage, root));
         assert!(root.height() <= supported * 0.85 + 0.1);
         if supported == 800.0 {
-            assert!((root.height() - 542.0).abs() < 0.1);
+            assert!((root.height() - 610.0).abs() < 0.1);
             assert!((root.max.y - 784.0).abs() < 0.1);
         }
         let mut obstacles: Vec<_> = app
@@ -172,7 +172,28 @@ fn shove_desktop_collapse_then_grow_recovers_same_entities_and_focus() {
             app.world().get::<CalculatedClip>(rest).unwrap().clip,
             rest_rect
         ));
-        tab(&mut app); // pause, after Rest wraps
+        tab(&mut app); // newly registered Special action follows Rest
+        let taunt = app.world().resource::<InputFocus>().get().unwrap();
+        assert_eq!(
+            app.world().get::<ActionButton>(taunt).unwrap().id,
+            "batjocura"
+        );
+        let taunt_rect = logical_node_rect(
+            app.world().get::<UiGlobalTransform>(taunt).unwrap(),
+            app.world().get::<ComputedNode>(taunt).unwrap(),
+        );
+        assert!(taunt_rect.width() >= 44.0 && taunt_rect.height() >= 44.0);
+        assert!(contains(stage, taunt_rect));
+        assert!(contains(
+            app.world().get::<CalculatedClip>(taunt).unwrap().clip,
+            taunt_rect
+        ));
+        assert!(
+            obstacles
+                .iter()
+                .all(|r| taunt_rect.intersect(*r).is_empty())
+        );
+        tab(&mut app); // pause, after Batjocură wraps
         for id in [
             "quick-strike",
             "normal-strike",
@@ -208,7 +229,7 @@ fn shove_desktop_collapse_then_grow_recovers_same_entities_and_focus() {
             assert!(obstacles.iter().all(|r| rect.intersect(*r).is_empty()));
         }
         println!(
-            "SHOVE_RESIZE_RECOVERED tiny={tiny} height={supported} root={root:?} inner={inner:?} same_entities=true same_focus_rest=true all9_trueclip_44px=true"
+            "SHOVE_RESIZE_RECOVERED tiny={tiny} height={supported} root={root:?} inner={inner:?} same_entities=true same_focus_rest=true all10_trueclip_44px=true"
         );
         if supported == 600.0 {
             let before = app.world().get::<ScrollPosition>(inner_entity).unwrap().0;

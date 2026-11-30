@@ -82,9 +82,9 @@ const FIGHT_PALETTE_PRESET: &str = "Voinicul";
 /// `browser::launch`, so logical == CSS px here).
 const MIN_TOUCH_TARGET: f32 = 44.0;
 
-/// #199's acceptance criterion: never more than four primary category
-/// controls at once.
-const MAX_CATEGORY_CONTROLS: usize = 4;
+/// #170 explicitly occupies the existing fifth category. Keep the44px
+/// floor, window and overlap guarantees; no hidden action/font shrink.
+const MAX_CATEGORY_CONTROLS: usize = 5;
 
 /// Every category the eight current actions span, in
 /// `combat::actions::CATEGORY_ORDER` order, with the exact sorted action ids
@@ -101,6 +101,7 @@ const EXPECTED_CATEGORIES: &[(&str, &[&str])] = &[
     ("defense", &["block", "imbrancire"]),
     ("movement", &["leap-forward", "step-back", "step-forward"]),
     ("utility", &["rest"]),
+    ("special", &["batjocura"]),
 ];
 
 const BASE_REQUIRED_ASSETS: &[(&str, &str)] = &[
@@ -160,7 +161,7 @@ pub fn run(
         Ok(()) if missing_baseline => {
             println!(
                 "\n{SCENARIO}: no accepted baseline existed yet for one or more states -- the \
-                 non-screenshot assertions above (≤4 categories, registered actions only, every \
+                 non-screenshot assertions above (≤5 categories, registered actions only, every \
                  target ≥44px, everything inside the stage rect) still ran and passed. Re-run \
                  with --update-baselines once you've reviewed the captured screenshots to \
                  accept them."

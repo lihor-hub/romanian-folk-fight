@@ -664,7 +664,13 @@ fn spawn_combat_fx(
         event,
     } in events.read().copied()
     {
-        let defender = match actor.opponent() {
+        let recipient = match event {
+            CombatEvent::Taunted { target, .. } | CombatEvent::TauntBackfired { target, .. } => {
+                target
+            }
+            _ => actor.opponent(),
+        };
+        let defender = match recipient {
             CombatSide::Player => players.single(),
             CombatSide::Enemy => enemies.single(),
         };
@@ -686,7 +692,9 @@ fn spawn_combat_fx(
             .map(|camera| camera.translation)
             .unwrap_or(Vec3::ZERO);
         match event {
-            CombatEvent::Shoved { .. } => {
+            CombatEvent::Shoved { .. }
+            | CombatEvent::Taunted { .. }
+            | CombatEvent::TauntBackfired { .. } => {
                 // Neutral contact, not landed damage: no number, hit-stop,
                 // flash or camera shake. Reuse the existing particle grammar.
                 spawn_particles(&mut commands, at, BLOCK_PARTICLE_COUNT, CREAM);
@@ -1260,6 +1268,64 @@ mod tests {
             BLOCK_PARTICLE_COUNT,
             "a block bursts a few (but visibly fewer-than-hit) chips — its own shape cue"
         );
+    }
+
+    #[test]
+    fn taunt_neutral_fx_targets_actual_affected_fighter_without_damage_flash_or_shake() {
+        for actor in [CombatSide::Player, CombatSide::Enemy] {
+            for success in [false, true] {
+                let mut app = test_app();
+                let recipient = if success { actor.opponent() } else { actor };
+                let expected_x = match recipient {
+                    CombatSide::Player => {
+                        app.world_mut()
+                            .query_filtered::<&Transform, With<PlayerFighter>>()
+                            .single(app.world())
+                            .unwrap()
+                            .translation
+                            .x
+                    }
+                    CombatSide::Enemy => {
+                        app.world_mut()
+                            .query_filtered::<&Transform, With<EnemyFighter>>()
+                            .single(app.world())
+                            .unwrap()
+                            .translation
+                            .x
+                    }
+                };
+                let event = if success {
+                    CombatEvent::Taunted {
+                        source: actor,
+                        target: recipient,
+                        hit_penalty: 20,
+                        chance_percent: 60,
+                        roll: 0,
+                    }
+                } else {
+                    CombatEvent::TauntBackfired {
+                        source: actor,
+                        target: recipient,
+                        hit_penalty: 20,
+                        chance_percent: 8,
+                        roll: 99,
+                    }
+                };
+                send_event(&mut app, actor, CombatAction::Batjocura, event);
+                assert!(damage_texts(&mut app).is_empty());
+                assert_eq!(count::<HitParticle>(&mut app), BLOCK_PARTICLE_COUNT);
+                assert_eq!(count::<HitStop>(&mut app), 0);
+                assert_eq!(count::<ImpactFlash>(&mut app), 0);
+                assert!(!app.world().resource::<ScreenShake>().is_active());
+                assert!(
+                    app.world_mut()
+                        .query_filtered::<(&Transform, &Sprite), With<HitParticle>>()
+                        .iter(app.world())
+                        .all(|(at, sprite)| (at.translation.x - expected_x).abs() < 0.001
+                            && sprite.color == CREAM)
+                );
+            }
+        }
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl Default for EffectRegistry {
     fn default() -> Self {
         // Production intentionally permits no persistent gameplay effect yet.
         Self {
-            definitions: &[super::effects::GUARD],
+            definitions: &[super::effects::GUARD, super::effects::TAUNT_HIT_PENALTY],
             allowed: &[],
         }
     }
@@ -356,10 +356,113 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::super::effects::{GUARD, GUARD_ID, InstanceId};
+    use super::super::effects::{
+        GUARD, GUARD_ID, InstanceId, TAUNT_HIT_PENALTY, TAUNT_HIT_PENALTY_ID,
+    };
     use super::fixtures::*;
     use super::*;
     use CombatSide::{Enemy, Player};
+
+    #[test]
+    fn taunt_summary_catalog_scope_and_persistence_alias_rejection() {
+        let mut owner = ActiveEffects::default();
+        owner.apply(TAUNT_HIT_PENALTY, Enemy, Player).unwrap();
+        let before = owner.checkpoint();
+        for _ in 0..8 {
+            let summaries = effect_summaries(&owner, Player);
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(
+                (summaries[0].line(), summaries[0].shape),
+                ("Batjocorit · 1 acțiune".into(), "-")
+            );
+            assert_eq!(owner.checkpoint(), before);
+        }
+        let registry = EffectRegistry::default();
+        assert!(registry.allowed.is_empty());
+        assert_eq!(
+            registry.definition(TAUNT_HIT_PENALTY_ID.0),
+            Ok(TAUNT_HIT_PENALTY)
+        );
+        assert_eq!(
+            PersistentEffectSnapshot::capture(&owner, registry),
+            Err(PersistenceError::FightLocal(TAUNT_HIT_PENALTY_ID))
+        );
+        let injected = PersistentEffectSnapshot {
+            sequence: 1,
+            instances: vec![PersistentEffectInstance {
+                id: 1,
+                effect_id: TAUNT_HIT_PENALTY_ID.0.into(),
+                source: PersistentSide::Enemy,
+                target: PersistentSide::Player,
+                remaining: PersistentDuration::Actions(1),
+                application_order: 1,
+                renewed_at: 1,
+            }],
+        };
+        assert_eq!(
+            injected.restore(registry),
+            // Existing ingress capacity guard runs before per-entry scope:
+            // the production allow-list is empty, so maximum instances is0.
+            Err(PersistenceError::InvalidState(
+                super::super::effects::EffectError::InvalidRestoration
+            ))
+        );
+        assert!(matches!(
+            EffectRegistry::new(&[TAUNT_HIT_PENALTY], &[TAUNT_HIT_PENALTY_ID]),
+            Err(PersistenceError::FightLocal(TAUNT_HIT_PENALTY_ID))
+        ));
+        // Even a bypassed test registry cannot give this ID persistent scope.
+        let forged_registry = EffectRegistry {
+            definitions: &[TAUNT_HIT_PENALTY],
+            allowed: &[TAUNT_HIT_PENALTY_ID],
+        };
+        assert_eq!(
+            injected.restore(forged_registry),
+            Err(PersistenceError::FightLocal(TAUNT_HIT_PENALTY_ID))
+        );
+        assert_eq!(owner.checkpoint(), before);
+        for alias in [
+            EffectDefinition {
+                scope: EffectScope::BetweenFights,
+                ..TAUNT_HIT_PENALTY
+            },
+            EffectDefinition {
+                modifiers: &[],
+                ..TAUNT_HIT_PENALTY
+            },
+        ] {
+            assert_eq!(
+                owner.validate_application(alias, Player),
+                Err(super::super::effects::EffectError::DefinitionConflict(
+                    TAUNT_HIT_PENALTY_ID
+                ))
+            );
+            assert_eq!(
+                owner.apply(alias, Player, Player),
+                Err(super::super::effects::EffectError::DefinitionConflict(
+                    TAUNT_HIT_PENALTY_ID
+                ))
+            );
+            assert!(
+                EffectRegistry::new(
+                    if alias.scope == EffectScope::BetweenFights {
+                        &[EffectDefinition {
+                            scope: EffectScope::BetweenFights,
+                            ..TAUNT_HIT_PENALTY
+                        }]
+                    } else {
+                        &[EffectDefinition {
+                            modifiers: &[],
+                            ..TAUNT_HIT_PENALTY
+                        }]
+                    },
+                    &[]
+                )
+                .is_err()
+            );
+            assert_eq!(owner.checkpoint(), before);
+        }
+    }
 
     #[test]
     fn summaries_keep_order_shape_romanian_label_and_duration_without_ticks() {

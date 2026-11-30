@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 mod effects;
 mod shove;
 mod strikes;
+mod taunt;
 
 use crate::web_smoke::browser::{self, Checkpoint, PageStatus};
 use crate::web_smoke::desktop_fight_freeze;
@@ -86,15 +87,15 @@ const REVIEW_SCREEN_KEY: &str = "rff_review_screen_v1";
 const REVIEW_PALETTE_KEY: &str = "rff_review_palette_v1";
 
 /// Fixed reproducible seed. Original normal baselines and #130/#162 proofs
-/// remain at fresh fight start. Only the LAST phone shove proof performs
-/// three real Rest/reply pairs and one shove, without resetting this seed.
+/// remain at fresh fight start. The phone tail performs three real Rest/reply
+/// pairs and Shove, then LAST continues its pending reply into Taunt. No reseed.
 const FIGHT_PALETTE_SEED: u64 = 20;
 /// `HeroPreset::Voinicul`'s exact display name (see `creation::draft::HeroPreset::name`).
 const FIGHT_PALETTE_PRESET: &str = "Voinicul";
 
-/// The nine current combat actions in the desktop command banner's group
+/// The ten current combat actions in the desktop command banner's group
 /// order (`combat::action_palette::BANNER_CATEGORY_ORDER`, combat redesign
-/// §3: strikes, movement, defense, recovery) — the exact keyboard tab order
+/// §3: strikes, movement, defense, recovery, special) — the exact keyboard tab order
 /// the desktop banner must produce. A future action added to
 /// `combat::actions::ALL_ACTIONS` (without also updating this constant)
 /// fails loudly here instead of silently under-testing the palette, the same
@@ -110,6 +111,7 @@ const EXPECTED_DESKTOP_TAB_ORDER: &[&str] = &[
     "block",
     "imbrancire",
     "rest",
+    "batjocura",
 ];
 
 /// The naturally-disabled desktop button this scenario checks a reason
@@ -118,9 +120,10 @@ const EXPECTED_DESKTOP_TAB_ORDER: &[&str] = &[
 const DISABLED_ACTION_ID: &str = "step-forward";
 const DISABLED_ACTION_REASON: &str = "Ești deja aproape.";
 
-/// The four phone categories in `CATEGORY_ORDER` — the exact keyboard tab
+/// The five registered phone categories in `CATEGORY_ORDER` — the exact keyboard tab
 /// order the closed phone bar must produce.
-const EXPECTED_PHONE_CATEGORY_ORDER: &[&str] = &["strikes", "defense", "movement", "utility"];
+const EXPECTED_PHONE_CATEGORY_ORDER: &[&str] =
+    &["strikes", "defense", "movement", "utility", "special"];
 /// The category this scenario opens on phone: its members
 /// (`step-forward`/`leap-forward`) are disabled at the fight's starting
 /// distance, same as `DISABLED_ACTION_ID` on desktop, and `step-back` is
@@ -589,7 +592,7 @@ fn run_viewport(
             dir,
         ));
     }
-    // Always last: original normal baseline, #130 and #162 remain strict/first.
+    // Original normal baseline, #130 and #162 remain strict/first; #169 follows.
     if let Err(message) = shove::exercise(&checkpoint, viewport, &dir) {
         if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
             let _ = artifacts::write_artifact(&dir, "shove-failure.png", png);
@@ -597,6 +600,18 @@ fn run_viewport(
         let _ = artifacts::write_artifact(&dir, "shove-failure.log", &message);
         return Err(SmokeError::scenario(
             format!("web-smoke {SCENARIO}[{checkpoint_name}] shove"),
+            message,
+            dir,
+        ));
+    }
+    // #170 is additive/LAST in this same unchanged-seed session, never a reset.
+    if let Err(message) = taunt::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "taunt-failure.png", png);
+        }
+        let _ = artifacts::write_artifact(&dir, "taunt-failure.log", &message);
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] taunt"),
             message,
             dir,
         ));

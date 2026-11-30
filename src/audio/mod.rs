@@ -170,7 +170,11 @@ impl Sfx {
 /// Total mapping from combat events to sounds: every variant plays something.
 pub fn sfx_for(event: CombatEvent) -> Sfx {
     match event {
-        CombatEvent::Missed | CombatEvent::Moved { .. } | CombatEvent::Shoved { .. } => Sfx::Whoosh,
+        CombatEvent::Missed
+        | CombatEvent::Moved { .. }
+        | CombatEvent::Shoved { .. }
+        | CombatEvent::Taunted { .. }
+        | CombatEvent::TauntBackfired { .. } => Sfx::Whoosh,
         CombatEvent::OutOfReach => Sfx::Fail,
         CombatEvent::Hit { .. } => Sfx::Hit,
         CombatEvent::Crit { .. } => Sfx::Crit,
@@ -535,6 +539,35 @@ mod tests {
             crate::combat::position::STEP_DISTANCE,
         );
         positions
+    }
+
+    #[test]
+    fn taunt_success_and_backfire_reuse_whoosh_only() {
+        for source in [
+            crate::combat::CombatSide::Player,
+            crate::combat::CombatSide::Enemy,
+        ] {
+            assert_eq!(
+                sfx_for(CombatEvent::Taunted {
+                    source,
+                    target: source.opponent(),
+                    hit_penalty: 20,
+                    chance_percent: 60,
+                    roll: 0
+                }),
+                Sfx::Whoosh
+            );
+            assert_eq!(
+                sfx_for(CombatEvent::TauntBackfired {
+                    source,
+                    target: source,
+                    hit_penalty: 20,
+                    chance_percent: 8,
+                    roll: 99
+                }),
+                Sfx::Whoosh
+            );
+        }
     }
 
     #[test]

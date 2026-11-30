@@ -664,6 +664,19 @@ fn animate_combat_events(
                         .insert(FootworkStep::new(from.x_of(target), to.x_of(target)));
                 }
             }
+            CombatEvent::Taunted { .. } | CombatEvent::TauntBackfired { .. } => {
+                // A threat/flourish, not contact: no lunge, footwork, Hurt,
+                // displacement or Guard application on either outcome.
+                if let Ok((entity, mut clip, mut anim, mut sprite, mut pose)) = attacker {
+                    set_clip(
+                        FighterClip::Attack,
+                        &mut clip,
+                        &mut anim,
+                        sprite.as_deref_mut(),
+                    );
+                    set_cutout_pose(&mut commands, entity, CutoutPose::Attack, &mut pose);
+                }
+            }
             CombatEvent::Rested { .. } | CombatEvent::OutOfStamina => {}
             CombatEvent::Moved { from, to } => {
                 // The event's snapshots are combat truth (the resolver has
@@ -2063,6 +2076,70 @@ mod tests {
             (positions.player_x, positions.enemy_x),
             "both transforms settle exactly on the authoritative positions"
         );
+    }
+
+    #[test]
+    fn taunt_plays_actor_attack_gesture_without_lunge_footwork_hurt_or_displacement() {
+        for actor in [CombatSide::Player, CombatSide::Enemy] {
+            for success in [false, true] {
+                let mut app = test_app();
+                let before = (player_transform_x(&mut app), enemy_transform_x(&mut app));
+                let target = if success { actor.opponent() } else { actor };
+                let event = if success {
+                    CombatEvent::Taunted {
+                        source: actor,
+                        target,
+                        hit_penalty: 20,
+                        chance_percent: 60,
+                        roll: 0,
+                    }
+                } else {
+                    CombatEvent::TauntBackfired {
+                        source: actor,
+                        target,
+                        hit_penalty: 20,
+                        chance_percent: 8,
+                        roll: 99,
+                    }
+                };
+                write_event_with_action(
+                    &mut app,
+                    actor,
+                    crate::combat::CombatAction::Batjocura,
+                    event,
+                );
+                let (player, enemy) = (
+                    side_state::<PlayerFighter>(&mut app).0,
+                    side_state::<EnemyFighter>(&mut app).0,
+                );
+                assert_eq!(
+                    (player, enemy),
+                    if actor == CombatSide::Player {
+                        (FighterClip::Attack, FighterClip::Idle)
+                    } else {
+                        (FighterClip::Idle, FighterClip::Attack)
+                    }
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&AttackLunge>()
+                        .iter(app.world())
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&FootworkStep>()
+                        .iter(app.world())
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    (player_transform_x(&mut app), enemy_transform_x(&mut app)),
+                    before
+                );
+            }
+        }
     }
 
     #[test]

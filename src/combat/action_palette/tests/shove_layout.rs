@@ -1,12 +1,18 @@
 //! Read-only CPU production HUD layout probe; no GPU/capture/baseline changes.
 #[path = "shove_recovery.rs"]
 mod recovery;
+#[path = "taunt_layout.rs"]
+mod taunt;
 use super::*;
 use crate::combat::hud::{FighterPanelRoot, LogPanelRoot};
 use crate::core::logical_node_rect;
 use bevy::ecs::system::RunSystemOnce;
 
 fn cpu_hud(width: u32, height: u32) -> App {
+    cpu_hud_mode(width, height, false)
+}
+
+fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -57,11 +63,21 @@ fn cpu_hud(width: u32, height: u32) -> App {
     app.insert_resource(ViewportInfo {
         width: width as f32,
         height: height as f32,
-        is_mobile: false,
+        is_mobile,
     });
-    app.insert_resource(LetterboxRect {
-        position: Vec2::ZERO,
-        size: Vec2::new(width as f32, height as f32),
+    // Preserve every existing desktop case's geometry; phone mode uses the
+    // ordinary390x844-style 4:3 stage and full-height viewport, not a new HUD.
+    app.insert_resource(if is_mobile {
+        let stage_height = width as f32 * crate::core::LOGICAL_HEIGHT / crate::core::LOGICAL_WIDTH;
+        LetterboxRect {
+            position: Vec2::new(0.0, (height as f32 - stage_height) / 2.0),
+            size: Vec2::new(width as f32, stage_height),
+        }
+    } else {
+        LetterboxRect {
+            position: Vec2::ZERO,
+            size: Vec2::new(width as f32, height as f32),
+        }
     });
     app.world_mut().spawn((
         Camera2d,
@@ -123,8 +139,8 @@ fn cpu_hud(width: u32, height: u32) -> App {
 
 #[test]
 fn shove_nine_row_design_floor_and_actual_production_bounds_probe() {
-    assert_eq!(super::super::super::actions::ALL_ACTIONS.len(), 9);
-    assert_eq!(banner_occupied_height(), 542.0);
+    assert_eq!(super::super::super::actions::ALL_ACTIONS.len(), 10);
+    assert_eq!(banner_occupied_height(), 610.0);
     assert_eq!(BANNER_MAX_HEIGHT_PERCENT, 85.0, "no unapproved cap change");
     assert!(
         banner_occupied_height() > 600.0 * BANNER_MAX_HEIGHT_PERCENT / 100.0,
@@ -163,7 +179,7 @@ fn shove_nine_row_design_floor_and_actual_production_bounds_probe() {
                     "status_overlap":panels.iter().any(|(_,p)|!p.intersect(rect).is_empty()),
                     "log_overlap":logs.iter().any(|p|!p.intersect(rect).is_empty())})
             }).collect();
-        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.len(), 10);
         for row in &rows {
             assert_eq!(row["focusable"], true);
             assert!(row["rect"][2].as_f64().unwrap() >= 44.0);
@@ -173,7 +189,7 @@ fn shove_nine_row_design_floor_and_actual_production_bounds_probe() {
             "SHOVE_NATIVE_LAYOUT {}",
             serde_json::json!({
                 "width":width,"height":height,"stage":format!("{stage:?}"),"banner":format!("{root:?}"),
-                "nominal_required":542,"cap":height as f32 * 0.85,
+                "nominal_required":610,"cap":height as f32 * 0.85,
                 "panels":format!("{panels:?}"),"logs":format!("{logs:?}"),"rows":rows,
                 "note":"actual CPU production HUD builders/live descriptor text/bundled font; not GPU pixels; images default handles"
             })
@@ -285,7 +301,7 @@ fn shove_scroll_all_nine_keyboard_targets_fit_live_safe_intervals_and_wheel() {
                     "UNSUPPORTED geometry: {name}/{height}/{grown}: {inner:?}"
                 );
                 if height == 800 && name == "center" && !grown {
-                    assert!((root.height() - 542.0).abs() < 0.1);
+                    assert!((root.height() - 610.0).abs() < 0.1);
                     assert!((root.max.y - 784.0).abs() < 0.1);
                 }
                 let mut obstacles: Vec<_> = app
@@ -327,6 +343,7 @@ fn shove_scroll_all_nine_keyboard_targets_fit_live_safe_intervals_and_wheel() {
                     "block",
                     "imbrancire",
                     "rest",
+                    "batjocura",
                 ];
                 for id in expected {
                     tab(&mut app);
@@ -385,7 +402,9 @@ fn shove_scroll_all_nine_keyboard_targets_fit_live_safe_intervals_and_wheel() {
                         contains(clip, rect),
                         "live FX growth must re-run existing focus reveal: {rect:?}/{clip:?}"
                     );
-                    println!("SHOVE_LIVE_FX_FOCUS_REVEAL focused=rest rect={rect:?} clip={clip:?}");
+                    println!(
+                        "SHOVE_LIVE_FX_FOCUS_REVEAL focused=batjocura rect={rect:?} clip={clip:?}"
+                    );
                 }
                 let before = app
                     .world_mut()
@@ -417,7 +436,7 @@ fn shove_scroll_all_nine_keyboard_targets_fit_live_safe_intervals_and_wheel() {
                     );
                 }
                 println!(
-                    "SHOVE_SCROLL_CONTRACT name={name} height={height} grown={grown} banner={root:?} true_clip={inner:?} wheel={before}->{after} all9_keyboard_visible=true"
+                    "SHOVE_SCROLL_CONTRACT name={name} height={height} grown={grown} banner={root:?} true_clip={inner:?} wheel={before}->{after} all10_keyboard_visible=true"
                 );
             }
         }

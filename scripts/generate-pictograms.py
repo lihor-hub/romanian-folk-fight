@@ -182,6 +182,8 @@ PICTOGRAMS = {
     "normal-strike": normal_strike,
     "heavy-strike": heavy_strike,
     "block": block,
+    # #170: byte-identical borrowed block action icon, not new taunt art.
+    "batjocura": block,
     "rest": rest,
     "step-forward": step_forward,
     # #169: reuse the existing positional pictogram; no new art design.

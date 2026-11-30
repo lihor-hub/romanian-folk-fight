@@ -11,6 +11,7 @@ use crate::character::{Attributes, stats};
 
 use super::effects::{
     ActionRestriction, ActiveEffects, EffectError, EffectiveStats, GUARD, GUARD_ID, LifecycleEvent,
+    TAUNT_HIT_PENALTY, TAUNT_HIT_PENALTY_PERCENT,
 };
 use super::position::{
     CombatSide, DuelPositions, MELEE_REACH, STEP_DISTANCE, leap_distance, step_distance,
@@ -27,6 +28,8 @@ pub const HEAVY_STRIKE_COST: i32 = 11;
 pub const BLOCK_COST: i32 = 3;
 /// Always-land positional counterplay, deliberately between Quick7 and Normal9.
 pub const SHOVE_COST: i32 = 8;
+/// Full cost, cheaper than Quick7; rejection is inert, not a turn pass.
+pub const TAUNT_COST: i32 = 5;
 /// Maximum continuous world-unit separation for a shove.
 pub const SHOVE_REACH: f32 = MELEE_REACH;
 /// Fixed forced displacement, independent of the actor's agility.
@@ -82,6 +85,8 @@ pub enum CombatAction {
     LeapForward,
     /// Always-land, no-damage push; cancels the target's canonical Guard.
     Imbrancire,
+    /// Any-position charisma action; penalty lasts one completed owner action.
+    Batjocura,
 }
 
 impl CombatAction {
@@ -99,6 +104,7 @@ impl CombatAction {
             Self::StepForward | Self::StepBack | Self::LeapForward | Self::Imbrancire => {
                 ActionRestriction::Movement
             }
+            Self::Batjocura => ActionRestriction::Taunts,
             Self::Block | Self::Rest => return None,
         };
         effects
@@ -117,6 +123,7 @@ impl CombatAction {
             Self::HeavyStrike => HEAVY_STRIKE_COST,
             Self::Block => BLOCK_COST,
             Self::Imbrancire => SHOVE_COST,
+            Self::Batjocura => TAUNT_COST,
             Self::Rest | Self::StepForward | Self::StepBack | Self::LeapForward => 0,
         }
     }
@@ -129,11 +136,47 @@ pub enum ShoveRejection {
     OutOfStamina,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TauntRejection {
+    OutOfStamina,
+    NotLiveDuel,
+}
+
+/// Existing formula with a LOCAL cap-safe input copy; no global stat change.
+pub fn taunt_percent(attributes: &Attributes) -> i32 {
+    let saturation = (stats::TAUNT_PERCENT_CAP - stats::TAUNT_PERCENT_BASE
+        + stats::TAUNT_PERCENT_PER_CARISMA
+        - 1)
+        / stats::TAUNT_PERCENT_PER_CARISMA;
+    let mut input = *attributes;
+    input.carisma = input.carisma.min(saturation as u32);
+    stats::taunt_percent(&input)
+}
+
+/// Conservative read-only availability: opponent THEN actor must both permit
+/// the canonical application before any roll/spending/ID binding/renewal.
+pub fn validate_taunt(
+    stamina: i32,
+    effects: &ActiveEffects,
+    side: CombatSide,
+) -> Result<(), ActionError> {
+    if let Some(restriction) = CombatAction::Batjocura.effect_restriction(effects, side) {
+        return Err(EffectError::ActionRestricted(restriction).into());
+    }
+    if stamina < TAUNT_COST {
+        return Err(ActionError::TauntUnavailable(TauntRejection::OutOfStamina));
+    }
+    effects.validate_application(TAUNT_HIT_PENALTY, side.opponent())?;
+    effects.validate_application(TAUNT_HIT_PENALTY, side)?;
+    Ok(())
+}
+
 /// Engine failures keep effect-owner diagnostics separate from action legality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionError {
     Effect(EffectError),
     ShoveUnavailable(ShoveRejection),
+    TauntUnavailable(TauntRejection),
 }
 
 impl From<EffectError> for ActionError {
@@ -242,6 +285,22 @@ pub enum CombatEvent {
         from: DuelPositions,
         to: DuelPositions,
     },
+    /// Actual affected target is the opponent; penalty is positive pp.
+    Taunted {
+        source: CombatSide,
+        target: CombatSide,
+        hit_penalty: i32,
+        chance_percent: i32,
+        roll: i32,
+    },
+    /// Actual affected target is the ACTOR, not its intended opponent.
+    TauntBackfired {
+        source: CombatSide,
+        target: CombatSide,
+        hit_penalty: i32,
+        chance_percent: i32,
+        roll: i32,
+    },
     /// A strike was rejected because the actor lacked the stamina; no state
     /// changed.
     OutOfStamina,
@@ -315,6 +374,12 @@ pub fn resolve_action_positioned(
     {
         return Err(ActionError::ShoveUnavailable(reason));
     }
+    if action == CombatAction::Batjocura {
+        if actor.hp <= 0 || target.hp <= 0 {
+            return Err(ActionError::TauntUnavailable(TauntRejection::NotLiveDuel));
+        }
+        validate_taunt(actor.stamina, effects, actor_side)?;
+    }
     // A rejected strike passes the ECS turn, but is not an effect boundary.
     // Match the legacy stamina-before-reach check without consuming RNG.
     if matches!(
@@ -353,19 +418,16 @@ pub fn resolve_action_positioned(
     };
     let mut projected_actor = project(actor, actor_side);
     let mut projected_target = project(target, actor_side.opponent());
-    let conditions = StrikeConditions {
-        in_reach: positions.in_melee_reach(),
-        guarding: effects.contains(actor_side.opponent(), GUARD_ID),
-    };
-    let combat = resolve_projected_action(
+    let resolution = resolve_projected_action(
         &mut projected_actor,
         &mut projected_target,
         action,
-        positions,
+        DuelContext { positions, effects },
         actor_side,
-        conditions,
         rng,
-    );
+    )?;
+    lifecycle.extend(resolution.lifecycle);
+    let combat = resolution.combat;
     actor.hp = projected_actor.hp;
     actor.stamina = projected_actor.stamina;
     target.hp = projected_target.hp;
@@ -378,21 +440,61 @@ pub fn resolve_action_positioned(
 }
 
 #[derive(Clone, Copy)]
-struct StrikeConditions {
+struct StrikeConditions<'a> {
     in_reach: bool,
     guarding: bool,
+    effects: &'a ActiveEffects,
+    actor_side: CombatSide,
 }
 
 fn resolve_projected_action(
     actor: &mut FighterState,
     target: &mut FighterState,
     action: CombatAction,
-    positions: &mut DuelPositions,
+    context: DuelContext<'_>,
     actor_side: CombatSide,
-    conditions: StrikeConditions,
     rng: &mut impl Rng,
-) -> Vec<CombatEvent> {
-    match action {
+) -> Result<ActionResolution, ActionError> {
+    let DuelContext { positions, effects } = context;
+    let conditions = StrikeConditions {
+        in_reach: positions.in_melee_reach(),
+        guarding: effects.contains(actor_side.opponent(), GUARD_ID),
+        effects,
+        actor_side,
+    };
+    let mut lifecycle = Vec::new();
+    let combat = match action {
+        CombatAction::Batjocura => {
+            let chance_percent = taunt_percent(&actor.attributes);
+            let rolled = rng.random_range(0..100);
+            let success = rolled < chance_percent;
+            let recipient = if success {
+                actor_side.opponent()
+            } else {
+                actor_side
+            };
+            // Exclusive owner unchanged since both-recipient preflight.
+            lifecycle.extend(effects.apply(TAUNT_HIT_PENALTY, actor_side, recipient)?);
+            actor.stamina -= TAUNT_COST;
+            let event = if success {
+                CombatEvent::Taunted {
+                    source: actor_side,
+                    target: recipient,
+                    hit_penalty: TAUNT_HIT_PENALTY_PERCENT,
+                    chance_percent,
+                    roll: rolled,
+                }
+            } else {
+                CombatEvent::TauntBackfired {
+                    source: actor_side,
+                    target: recipient,
+                    hit_penalty: TAUNT_HIT_PENALTY_PERCENT,
+                    chance_percent,
+                    roll: rolled,
+                }
+            };
+            vec![event]
+        }
         CombatAction::QuickStrike => strike(
             actor,
             target,
@@ -465,7 +567,8 @@ fn resolve_projected_action(
                 positions.advance(actor_side, distance)
             })
         }
-    }
+    };
+    Ok(ActionResolution { combat, lifecycle })
 }
 
 /// Resolves one strike: pay `cost` stamina (or reject the strike as a
@@ -477,7 +580,7 @@ fn strike(
     cost: i32,
     base_hit: i32,
     damage_percent: i32,
-    conditions: StrikeConditions,
+    conditions: StrikeConditions<'_>,
     rng: &mut impl Rng,
 ) -> Vec<CombatEvent> {
     if actor.stamina < cost {
@@ -488,7 +591,10 @@ fn strike(
     }
     actor.stamina -= cost;
 
-    let hit_chance = stats::hit_percent(&actor.attributes, &target.attributes, base_hit);
+    let hit_chance = conditions.effects.modified_hit_percent(
+        conditions.actor_side,
+        stats::hit_percent(&actor.attributes, &target.attributes, base_hit),
+    );
     if !roll(rng, hit_chance) {
         return vec![CombatEvent::Missed];
     }
@@ -553,6 +659,7 @@ pub(super) fn roll(rng: &mut impl Rng, percent: i32) -> bool {
 #[cfg(test)]
 mod tests {
     mod shove;
+    mod taunt;
     use super::*;
     use crate::character::stats::{CRIT_PERCENT_CAP, HIT_PERCENT_MAX, HIT_PERCENT_MIN};
     use crate::combat::position::{ARENA_BOUNDS, MAX_SEPARATION, MIN_SEPARATION, STEP_DISTANCE};
@@ -1898,10 +2005,15 @@ mod tests {
             StepForward,
             StepBack,
             LeapForward,
+            Batjocura,
         ];
         for side in [CombatSide::Player, CombatSide::Enemy] {
             for restricted_side in [CombatSide::Player, CombatSide::Enemy] {
-                for restriction in [ActionRestriction::Movement, ActionRestriction::Strikes] {
+                for restriction in [
+                    ActionRestriction::Movement,
+                    ActionRestriction::Strikes,
+                    ActionRestriction::Taunts,
+                ] {
                     for action in actions {
                         let mut effects = ActiveEffects::default();
                         effects.apply(GUARD, side, side).unwrap();
@@ -1911,6 +2023,7 @@ mod tests {
                             restrictions: match restriction {
                                 ActionRestriction::Movement => &[ActionRestriction::Movement],
                                 ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                                ActionRestriction::Taunts => &[ActionRestriction::Taunts],
                             },
                             ..GUARD
                         };
@@ -1932,6 +2045,7 @@ mod tests {
                                 ActionRestriction::Strikes => {
                                     matches!(action, QuickStrike | NormalStrike | HeavyStrike)
                                 }
+                                ActionRestriction::Taunts => matches!(action, Batjocura),
                             };
                         let result = resolve_action_positioned(
                             &mut actor,

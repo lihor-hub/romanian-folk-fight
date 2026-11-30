@@ -32,6 +32,9 @@ impl Default for AiProfile {
     }
 }
 
+/// Narrow social build path; unrelated weights and priority ladder unchanged.
+pub const TAUNT_AI_MIN_CARISMA: u32 = 10;
+
 /// Percent chance to Rest (vs Block) in the exhausted-and-hurt branch.
 const EXHAUSTED_REST_PERCENT: i32 = 70;
 /// Low relative to Normal9, NOT unable to afford Quick7: only stamina8.
@@ -90,6 +93,19 @@ pub fn choose_action_at_separation(
     retreat_space: f32,
     rng: &mut impl Rng,
 ) -> CombatAction {
+    // Deterministic, resource-only affordability: no reach or weighted reroll.
+    if me.attributes.carisma >= TAUNT_AI_MIN_CARISMA
+        && me.stamina >= CombatAction::Batjocura.stamina_cost()
+        && [
+            CombatAction::QuickStrike,
+            CombatAction::NormalStrike,
+            CombatAction::HeavyStrike,
+        ]
+        .into_iter()
+        .all(|action| me.stamina < action.stamina_cost())
+    {
+        return CombatAction::Batjocura;
+    }
     // 1. Cannot pay for any strike: recover.
     if me.stamina < QUICK_STRIKE_COST {
         return CombatAction::Rest;
@@ -188,6 +204,50 @@ mod tests {
     use crate::combat::engine::{CombatEvent, DuelContext, resolve_action_positioned};
     use crate::combat::position::{CombatSide, DuelPositions};
     use rand::SeedableRng;
+
+    #[test]
+    fn high_charisma_fighter_chooses_taunt_only_in_narrow_affordable_state() {
+        for seed in 0..32 {
+            for separation in [140., 250., 360.] {
+                for stamina in 0..=11 {
+                    for charisma in [1, 9, 10, 20] {
+                        let mut me = FighterState::new(Attributes {
+                            carisma: charisma,
+                            ..Attributes::default()
+                        });
+                        me.stamina = stamina;
+                        let foe = FighterState::new(Attributes::default());
+                        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                        let before = rng.clone();
+                        let choice = choose_action_at_separation(
+                            &me,
+                            &foe,
+                            &AiProfile::default(),
+                            separation,
+                            220.,
+                            &mut rng,
+                        );
+                        let eligible = charisma >= 10 && (5..7).contains(&stamina);
+                        assert_eq!(
+                            choice == CombatAction::Batjocura,
+                            eligible,
+                            "{seed}/{separation}/{stamina}/{charisma}"
+                        );
+                        if eligible {
+                            assert_eq!(
+                                rng.get_word_pos(),
+                                before.get_word_pos(),
+                                "deterministic selection adds no RNG"
+                            );
+                        }
+                        if stamina < 7 && !eligible {
+                            assert_eq!(choice, CombatAction::Rest);
+                        }
+                    }
+                }
+            }
+        }
+    }
     use rand_chacha::ChaCha8Rng;
 
     fn attrs(putere: u32, agilitate: u32, vitalitate: u32, noroc: u32) -> Attributes {
@@ -586,6 +646,9 @@ mod tests {
                 CombatAction::Imbrancire => assert!(
                     super::super::engine::shove_rejection(MIN_SEPARATION, me.stamina).is_none()
                 ),
+                CombatAction::Batjocura => {
+                    panic!("sample {sample}: baseline-charisma legacy policy chose taunt")
+                }
                 CombatAction::Block => {}
                 CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
                     panic!("sample {sample}: close-range policy chose movement")
