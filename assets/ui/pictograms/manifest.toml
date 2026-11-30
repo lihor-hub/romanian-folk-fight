@@ -101,6 +101,19 @@ license = "CC0 1.0"
 dimensions = [32, 32]
 sampler = "linear"
 
+# Borrowed Block icon for Batjocură, not Guard semantics or new taunt art.
+[[record]]
+id = "ui.pictogram-batjocura"
+path = "batjocura.png"
+kind = "image"
+category = "ui-icon"
+status = "runtime"
+provenance = "repo-generated"
+generator = "scripts/generate-pictograms.py"
+license = "CC0 1.0"
+dimensions = [32, 32]
+sampler = "linear"
+
 # Byte-identical step-forward vocabulary reuse, not newly commissioned art.
 [[record]]
 id = "ui.pictogram-imbrancire"

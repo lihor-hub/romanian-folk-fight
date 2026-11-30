@@ -46,6 +46,8 @@ pub enum Stat {
     Attribute(AttributeKind),
     DamageBonus,
     Armor,
+    /// Additive percentage points after the legacy base hit-chance clamp.
+    HitChance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub struct StatModifier {
 pub enum ActionRestriction {
     Movement,
     Strikes,
+    Taunts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +102,28 @@ pub const GUARD: EffectDefinition = EffectDefinition {
     scope: EffectScope::FightLocal,
 };
 
+pub const TAUNT_HIT_PENALTY_ID: EffectId = EffectId("taunt-hit-penalty");
+pub const TAUNT_HIT_PENALTY_PERCENT: i32 = 20;
+
+/// One completed action of the affected fighter, refreshed rather than stacked.
+pub const TAUNT_HIT_PENALTY: EffectDefinition = EffectDefinition {
+    id: TAUNT_HIT_PENALTY_ID,
+    duration: Duration::Actions(1),
+    stack: StackPolicy::Refresh,
+    modifiers: &[StatModifier {
+        stat: Stat::HitChance,
+        amount: -TAUNT_HIT_PENALTY_PERCENT,
+    }],
+    restrictions: &[],
+    curable: true,
+    grants_immunity: &[],
+    presentation: PresentationIdentity {
+        label: "Batjocorit",
+        pictogram: "debuff",
+    },
+    scope: EffectScope::FightLocal,
+};
+
 fn validate_definition(definition: EffectDefinition) -> Result<(), EffectError> {
     if definition.id.0.is_empty()
         || definition.duration == Duration::Actions(0)
@@ -108,7 +133,9 @@ fn validate_definition(definition: EffectDefinition) -> Result<(), EffectError> 
     {
         return Err(EffectError::InvalidDefinition);
     }
-    if definition.id == GUARD_ID && definition != GUARD {
+    if (definition.id == GUARD_ID && definition != GUARD)
+        || (definition.id == TAUNT_HIT_PENALTY_ID && definition != TAUNT_HIT_PENALTY)
+    {
         return Err(EffectError::DefinitionConflict(definition.id));
     }
     Ok(())
@@ -355,15 +382,13 @@ impl ActiveEffects {
         self.on(target).filter(|effect| effect.definition.curable)
     }
 
-    /// Validate before any mutation. ID+target is the stacking group, independent
-    /// of source. Refresh updates source/duration but not original order or ID.
-    /// Replacement removes old instances in order, then appends the new one.
-    pub fn apply(
-        &mut self,
+    /// Read-only application preflight. Does not bind a definition, allocate an
+    /// ID, renew an instance or advance an owner. apply uses the same checks.
+    pub fn validate_application(
+        &self,
         definition: EffectDefinition,
-        source: CombatSide,
         target: CombatSide,
-    ) -> Result<Vec<LifecycleEvent>, EffectError> {
+    ) -> Result<(), EffectError> {
         validate_definition(definition)?;
         if self
             .definitions
@@ -390,6 +415,21 @@ impl ActiveEffects {
         {
             return Err(EffectError::StackLimit(definition.id));
         }
+        self.sequence
+            .checked_add(1)
+            .ok_or(EffectError::OrderExhausted)?;
+        Ok(())
+    }
+
+    /// ID+target is the stacking group, independent of source. Refresh keeps
+    /// instance/order and renews source/duration; replacement appends a new ID.
+    pub fn apply(
+        &mut self,
+        definition: EffectDefinition,
+        source: CombatSide,
+        target: CombatSide,
+    ) -> Result<Vec<LifecycleEvent>, EffectError> {
+        self.validate_application(definition, target)?;
         let next = self
             .sequence
             .checked_add(1)
@@ -515,6 +555,19 @@ impl ActiveEffects {
             }
         });
         events
+    }
+
+    /// Apply generic hit modifiers AFTER the legacy attribute/base clamp.
+    /// The canonical taunt is -20pp; no modifier means exactly the old chance.
+    pub fn modified_hit_percent(&self, target: CombatSide, base: i32) -> i32 {
+        let delta = self
+            .on(target)
+            .flat_map(|effect| effect.definition.modifiers)
+            .filter(|modifier| modifier.stat == Stat::HitChance)
+            .fold(0i128, |sum, modifier| {
+                sum.saturating_add(i128::from(modifier.amount))
+            });
+        i128::from(base).saturating_add(delta).clamp(0, 100) as i32
     }
 
     /// Add all flat modifiers before clamping once to each field's representable

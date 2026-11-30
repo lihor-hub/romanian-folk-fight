@@ -704,6 +704,15 @@ fn spawn_category_button(
                 Text::new(category_label(category)),
                 ui_font.text_font_bold(16.0),
                 TextColor(CREAM),
+                // Keep every label inside its equal-width touch target. A long
+                // single word may wrap, but never shrink or spill into a neighbor.
+                TextLayout::new(Justify::Center, bevy::text::LineBreak::WordOrCharacter),
+                Node {
+                    width: Val::Percent(100.0),
+                    min_width: Val::Px(0.0),
+                    max_width: Val::Percent(100.0),
+                    ..default()
+                },
             ));
         });
 }
@@ -843,7 +852,7 @@ fn glyph_for(pictogram_id: ActionId) -> &'static str {
         "quick-strike" => ">>",
         "normal-strike" => "=>",
         "heavy-strike" => "**",
-        "block" => "[]",
+        "block" | "batjocura" => "[]",
         "rest" => "++",
         "step-forward" => "->",
         "step-back" => "<-",
@@ -1422,7 +1431,14 @@ fn banner_effective_padding() -> f32 {
 #[cfg(test)]
 fn banner_occupied_height() -> f32 {
     let rows = super::actions::ALL_ACTIONS.len() as f32;
-    let groups = 4.0;
+    let groups = BANNER_CATEGORY_ORDER
+        .into_iter()
+        .filter(|category| {
+            super::actions::ALL_ACTIONS
+                .iter()
+                .any(|action| super::actions::action_category(*action) == *category)
+        })
+        .count() as f32;
     rows * BANNER_ROW_HEIGHT
         + groups * BANNER_HEADER_HEIGHT
         // Each group is a column with `BANNER_ROW_GAP` between its header
@@ -1641,9 +1657,9 @@ mod tests {
     // --- pure descriptor generation used by the palette ---
 
     #[test]
-    fn spawn_placeholder_produces_all_nine_actions_with_no_disabled_reason() {
+    fn spawn_placeholder_produces_all_ten_actions_with_no_disabled_reason() {
         let descriptors = generate_action_descriptors(&DescriptorContext::spawn_placeholder());
-        assert_eq!(descriptors.len(), 9);
+        assert_eq!(descriptors.len(), 10);
     }
 
     // --- headless screen behavior (moved from the pre-#189 hud.rs) ---
@@ -1669,6 +1685,12 @@ mod tests {
                     ActionCategory::Strikes,
                     CombatAction::QuickStrike,
                     EFFECT_STRIKES_DISABLED_REASON,
+                ),
+                (
+                    ActionRestriction::Taunts,
+                    ActionCategory::Special,
+                    CombatAction::Batjocura,
+                    "Efect: batjocură blocată.",
                 ),
             ] {
                 let mut app = if mobile {
@@ -1702,6 +1724,7 @@ mod tests {
                                 restrictions: match restriction {
                                     ActionRestriction::Movement => &[ActionRestriction::Movement],
                                     ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                                    ActionRestriction::Taunts => &[ActionRestriction::Taunts],
                                 },
                                 ..FIGHT_DEBUFF
                             },
@@ -1765,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn entering_fight_spawns_all_nine_action_buttons() {
+    fn entering_fight_spawns_all_ten_action_buttons() {
         let mut app = test_app();
         let buttons = app
             .world_mut()
@@ -1773,8 +1796,8 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(
-            buttons, 9,
-            "three strikes, two defense, three movement and one recovery"
+            buttons, 10,
+            "three strikes, two defense, three movement, one recovery and one special"
         );
     }
 
@@ -1787,7 +1810,7 @@ mod tests {
             .query::<&ActionGlyph>()
             .iter(app.world())
             .count();
-        assert_eq!(glyphs, 9, "every action row has a pictogram tile");
+        assert_eq!(glyphs, 10, "every action row has a pictogram tile");
 
         let node = app
             .world_mut()
@@ -1813,8 +1836,8 @@ mod tests {
     /// Nine full-size targets require scrolling at600, not a raised cap.
     #[test]
     fn banner_nominal_content_preserves_registry_count_and_scroll_budget() {
-        assert_eq!(super::super::actions::ALL_ACTIONS.len(), 9);
-        assert_eq!(banner_occupied_height(), 542.0);
+        assert_eq!(super::super::actions::ALL_ACTIONS.len(), 10);
+        assert_eq!(banner_occupied_height(), 610.0);
         assert_eq!(BANNER_MAX_HEIGHT_PERCENT, 85.0);
         assert!(banner_occupied_height() > 600.0 * BANNER_MAX_HEIGHT_PERCENT / 100.0);
         const { assert!(BANNER_ROW_HEIGHT >= MIN_TOUCH_TARGET) };
@@ -1874,6 +1897,8 @@ mod tests {
                 "imbrancire",
                 "header:Utility",
                 "rest",
+                "header:Special",
+                "batjocura",
             ],
             "groups follow §3's decision order, rows follow ALL_ACTIONS' relative order"
         );
@@ -2198,8 +2223,8 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(
-            buttons, 10,
-            "nine real descriptors plus the test-registered tenth"
+            buttons, 11,
+            "ten real descriptors plus the test-registered eleventh"
         );
 
         let extra_button = find_button(&mut app, "test-extra-action");
@@ -2230,14 +2255,14 @@ mod tests {
     }
 
     #[test]
-    fn without_a_test_registration_the_palette_stays_at_nine_buttons() {
+    fn without_a_test_registration_the_palette_stays_at_ten_buttons() {
         let mut app = test_app();
         let buttons = app
             .world_mut()
             .query_filtered::<(), (With<ActionButton>, With<Button>)>()
             .iter(app.world())
             .count();
-        assert_eq!(buttons, 9, "ExtraDescriptors defaults to empty");
+        assert_eq!(buttons, 10, "ExtraDescriptors defaults to empty");
     }
 
     // --- phone category disclosure (#199) ---
@@ -2269,7 +2294,7 @@ mod tests {
         }
 
         #[test]
-        fn phone_layout_shows_at_most_four_category_buttons_meeting_the_touch_target() {
+        fn phone_layout_shows_five_category_buttons_meeting_the_touch_target() {
             let mut app = mobile_test_app();
 
             let categories: Vec<Entity> = app
@@ -2278,14 +2303,14 @@ mod tests {
                 .iter(app.world())
                 .collect();
             assert!(
-                !categories.is_empty() && categories.len() <= 4,
-                "expected 1..=4 category controls, got {}",
+                categories.len() == 5,
+                "expected five registered category controls, got {}",
                 categories.len()
             );
             assert_eq!(
                 categories.len(),
-                4,
-                "the eight real actions span exactly four categories today"
+                5,
+                "the ten real actions span all five existing categories"
             );
 
             for entity in categories {
@@ -2459,18 +2484,20 @@ mod tests {
                 .set(GameState::Fight);
             app.update();
 
-            // The Special category now has one member, so a fifth category
-            // control appears -- proof membership is fully descriptor-driven,
-            // not a hard-coded four-category assumption.
+            // Special's existing Batjocură plus the test registration share
+            // the fifth generic group; no extra category/layout branch.
             let special_button = find_category_button(&mut app, ActionCategory::Special);
             press_button(&mut app, special_button);
-            assert_eq!(action_button_ids(&mut app), vec!["test-extra-action"]);
+            assert_eq!(
+                action_button_ids(&mut app),
+                vec!["batjocura", "test-extra-action"]
+            );
         }
 
         #[test]
         fn crossing_into_mobile_at_runtime_rebuilds_categories_from_the_flat_row() {
             let mut app = test_app();
-            assert_eq!(action_button_ids(&mut app).len(), 9, "starts desktop-flat");
+            assert_eq!(action_button_ids(&mut app).len(), 10, "starts desktop-flat");
 
             app.world_mut()
                 .resource_mut::<ViewportInfo>()
@@ -2492,7 +2519,7 @@ mod tests {
                 .query_filtered::<(), With<CategoryButton>>()
                 .iter(app.world())
                 .count();
-            assert_eq!(categories, 4);
+            assert_eq!(categories, 5);
         }
 
         #[test]
@@ -2509,7 +2536,7 @@ mod tests {
 
             assert_eq!(
                 action_button_ids(&mut app).len(),
-                9,
+                10,
                 "back to the full desktop row"
             );
             let categories = app
@@ -2739,7 +2766,7 @@ mod tests {
         }
 
         #[test]
-        fn desktop_tab_order_matches_the_nine_visible_buttons_left_to_right() {
+        fn desktop_tab_order_matches_the_ten_visible_buttons_left_to_right() {
             let mut app = test_app();
 
             // #216: the HUD's ⏸ button is its own `TabGroup::new(-1)`,
@@ -2761,6 +2788,7 @@ mod tests {
                 "block",
                 "imbrancire",
                 "rest",
+                "batjocura",
             ];
             let mut seen = Vec::new();
             for _ in 0..expected.len() {
@@ -2781,7 +2809,7 @@ mod tests {
         }
 
         #[test]
-        fn phone_closed_tab_order_visits_only_the_four_category_buttons() {
+        fn phone_closed_tab_order_visits_only_the_five_category_buttons() {
             let mut app = mobile_test_app();
 
             // #216: the HUD's ⏸ button precedes the palette's own group.
@@ -2793,6 +2821,7 @@ mod tests {
                 ActionCategory::Defense,
                 ActionCategory::Movement,
                 ActionCategory::Utility,
+                ActionCategory::Special,
             ];
             let mut seen = Vec::new();
             for _ in 0..expected.len() {
@@ -2829,6 +2858,7 @@ mod tests {
                 ActionCategory::Defense,
                 ActionCategory::Movement,
                 ActionCategory::Utility,
+                ActionCategory::Special,
             ];
 
             for expected in expected_actions {
@@ -3018,10 +3048,11 @@ mod tests {
             // `0`), so a blind walk must tolerate landing on it (no
             // `ActionButton`, so `focused_action_id` is `None` there)
             // instead of assuming every stop is an action button.
-            for _ in 0..10 {
+            let stops = super::super::super::actions::ALL_ACTIONS.len() + 2; // extra + pause
+            for _ in 0..stops {
                 press_key_and_settle(&mut app, KeyCode::Tab);
             }
-            let visited: Vec<ActionId> = (0..10)
+            let visited: Vec<ActionId> = (0..stops)
                 .filter_map(|_| {
                     press_key_and_settle(&mut app, KeyCode::Tab);
                     focused_action_id(&mut app)

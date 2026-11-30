@@ -99,9 +99,13 @@ impl AnnouncerState {
         rng: &mut impl Rng,
     ) -> String {
         let pool = lines::pool(key);
-        let index = if key == LineKey::Shoved {
-            // Shove's no-combat-RNG contract includes narration. Reuse the
-            // existing last index; every other pool keeps its old draw path.
+        let index = if matches!(
+            key,
+            LineKey::Shoved | LineKey::Taunted | LineKey::TauntBackfired
+        ) {
+            // Shoved keeps its existing cycle; the two appended taunt pools
+            // must not add a combat sample. All13 historical random pools
+            // keep their original draw path and last-index slots.
             self.last[key.index()].map_or(0, |previous| (previous + 1) % pool.len())
         } else {
             pick_index(pool.len(), self.last[key.index()], rng)
@@ -124,6 +128,8 @@ pub fn event_key(event: CombatEvent) -> (LineKey, i32) {
         CombatEvent::Guarded => (LineKey::Guarded, 0),
         CombatEvent::Moved { .. } => (LineKey::Moved, 0),
         CombatEvent::Shoved { .. } => (LineKey::Shoved, 0),
+        CombatEvent::Taunted { hit_penalty, .. } => (LineKey::Taunted, hit_penalty),
+        CombatEvent::TauntBackfired { hit_penalty, .. } => (LineKey::TauntBackfired, hit_penalty),
         CombatEvent::Rested { amount } => (LineKey::Rested, amount),
         CombatEvent::OutOfStamina => (LineKey::OutOfStamina, 0),
         CombatEvent::Defeated => (LineKey::Defeated, 0),
@@ -398,6 +404,7 @@ fn expire_banner(
 
 #[cfg(test)]
 mod tests {
+    mod taunt;
     use super::*;
     use crate::arena::ArenaPlugin;
     use crate::character::Attributes;
@@ -822,10 +829,12 @@ mod tests {
         let mut state = AnnouncerState::default();
         let mut actual = ChaCha8Rng::seed_from_u64(169);
         let mut expected = actual.clone();
-        for key in LineKey::ALL
-            .into_iter()
-            .filter(|key| *key != LineKey::Shoved)
-        {
+        for key in LineKey::ALL.into_iter().filter(|key| {
+            !matches!(
+                key,
+                LineKey::Shoved | LineKey::Taunted | LineKey::TauntBackfired
+            )
+        }) {
             let mut last = None;
             for _ in 0..10 {
                 let pool = lines::pool(key);

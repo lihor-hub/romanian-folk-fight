@@ -66,12 +66,12 @@ pub enum ActionCategory {
     Movement,
     /// Recovery and non-damage utility: rest.
     Utility,
-    /// Reserved for later registrations: taunt, spells, consumables.
+    /// Social action Batjocură; also the existing seam for spells/consumables.
     Special,
 }
 
 /// One resource an action can cost (or restore). Only [`ActionCost::Stamina`]
-/// and [`ActionCost::Restore`] are used by the current nine actions
+/// and [`ActionCost::Restore`] are used by the current ten actions
 /// (movement costs [`ActionCost::None`] — a position change, not a resource
 /// spend); [`ActionCost::Mana`]/[`ActionCost::Item`] exist so a later spell
 /// or consumable (#199/#213) can register without extending this enum.
@@ -167,7 +167,7 @@ impl ActionDescriptor {
 /// LeapForward / StepBack order (both advances before the retreat), then
 /// block and rest. Within each [`ActionCategory`], grouping consumers keep
 /// this relative order.
-pub const ALL_ACTIONS: [CombatAction; 9] = [
+pub const ALL_ACTIONS: [CombatAction; 10] = [
     CombatAction::QuickStrike,
     CombatAction::NormalStrike,
     CombatAction::HeavyStrike,
@@ -177,6 +177,7 @@ pub const ALL_ACTIONS: [CombatAction; 9] = [
     CombatAction::LeapForward,
     CombatAction::StepBack,
     CombatAction::Imbrancire,
+    CombatAction::Batjocura,
 ];
 
 /// Everything [`generate_action_descriptors`] needs to derive every
@@ -261,6 +262,7 @@ pub fn action_label(action: CombatAction) -> &'static str {
         CombatAction::StepBack => "Pas înapoi",
         CombatAction::LeapForward => "Salt înainte",
         CombatAction::Imbrancire => "Îmbrâncire",
+        CombatAction::Batjocura => "Batjocură",
     }
 }
 
@@ -282,6 +284,7 @@ pub fn action_id(action: CombatAction) -> ActionId {
         CombatAction::StepBack => "step-back",
         CombatAction::LeapForward => "leap-forward",
         CombatAction::Imbrancire => "imbrancire",
+        CombatAction::Batjocura => "batjocura",
     }
 }
 
@@ -292,6 +295,7 @@ pub fn action_category(action: CombatAction) -> ActionCategory {
             ActionCategory::Strikes
         }
         CombatAction::Block | CombatAction::Imbrancire => ActionCategory::Defense,
+        CombatAction::Batjocura => ActionCategory::Special,
         CombatAction::Rest => ActionCategory::Utility,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCategory::Movement
@@ -308,7 +312,8 @@ pub fn action_cost(action: CombatAction) -> ActionCost {
         | CombatAction::NormalStrike
         | CombatAction::HeavyStrike
         | CombatAction::Block
-        | CombatAction::Imbrancire => ActionCost::Stamina(action.stamina_cost()),
+        | CombatAction::Imbrancire
+        | CombatAction::Batjocura => ActionCost::Stamina(action.stamina_cost()),
         CombatAction::Rest => ActionCost::Restore(REST_RESTORE),
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCost::None
@@ -331,7 +336,7 @@ fn position_legal(action: CombatAction, separation: f32, wall_pinned: bool) -> b
             in_melee_reach(separation)
         }
         CombatAction::Imbrancire => super::engine::shove_rejection(separation, i32::MAX).is_none(),
-        CombatAction::Block | CombatAction::Rest => true,
+        CombatAction::Block | CombatAction::Rest | CombatAction::Batjocura => true,
         CombatAction::StepForward | CombatAction::LeapForward => separation > MIN_SEPARATION,
         CombatAction::StepBack => separation < MAX_SEPARATION && !wall_pinned,
     }
@@ -435,6 +440,7 @@ fn hit_chance(action: CombatAction, attacker: &Attributes, defender: &Attributes
             defender,
             HEAVY_STRIKE_BASE_HIT,
         )),
+        CombatAction::Batjocura => Some(super::engine::taunt_percent(attacker)),
         CombatAction::Block | CombatAction::Rest | CombatAction::Imbrancire => None,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => None,
     }
@@ -515,6 +521,7 @@ pub fn action_disabled_reason(
             match restriction {
                 ActionRestriction::Movement => EFFECT_MOVEMENT_DISABLED_REASON,
                 ActionRestriction::Strikes => EFFECT_STRIKES_DISABLED_REASON,
+                ActionRestriction::Taunts => "Efect: batjocură blocată.",
             }
             .into(),
         );
@@ -540,6 +547,20 @@ pub fn action_disabled_reason(
                     format!("Stamina insuficientă (nevoie {}).", action.stamina_cost())
                 }
             })
+        }
+        CombatAction::Batjocura => {
+            if stamina < action.stamina_cost() {
+                Some(format!(
+                    "Stamina insuficientă (nevoie {}).",
+                    action.stamina_cost()
+                ))
+            } else if effects.is_some_and(|owner| {
+                super::engine::validate_taunt(stamina, owner, CombatSide::Player).is_err()
+            }) {
+                Some("Efect: batjocura nu poate fi aplicată.".into())
+            } else {
+                None
+            }
         }
         CombatAction::Block | CombatAction::Rest => None,
         CombatAction::StepForward | CombatAction::LeapForward => {
@@ -606,7 +627,22 @@ fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescri
         label: action_label(action),
         pictogram_id: id,
         cost: action_cost(action),
-        hit_chance: hit_chance(action, &ctx.player_attributes, &ctx.enemy_attributes),
+        hit_chance: hit_chance(action, &ctx.player_attributes, &ctx.enemy_attributes).map(
+            |chance| {
+                if matches!(
+                    action,
+                    CombatAction::QuickStrike
+                        | CombatAction::NormalStrike
+                        | CombatAction::HeavyStrike
+                ) {
+                    ctx.effects.map_or(chance, |owner| {
+                        owner.modified_hit_percent(CombatSide::Player, chance)
+                    })
+                } else {
+                    chance
+                }
+            },
+        ),
         position_legal: position_legal(action, ctx.separation, ctx.player_wall_pinned),
         enabled: disabled_reason.is_none(),
         disabled_reason,
@@ -614,7 +650,7 @@ fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescri
     }
 }
 
-/// The one descriptor generator #189 requires: produces all eight current
+/// The one descriptor generator #189 requires: produces all ten current
 /// actions' descriptors from `ctx`, deriving legality/cost/chance from the
 /// existing engine/HUD rules. `action_palette` appends
 /// [`ExtraDescriptors`] after this — registering a later real action means
@@ -914,9 +950,16 @@ mod tests {
     }
 
     #[test]
-    fn generate_action_descriptors_produces_all_nine_current_actions() {
+    fn taunt_is_registered_through_the_canonical_descriptor_generator() {
         let descriptors = generate_action_descriptors(&ctx(PLAYER_TURN, 50));
-        assert_eq!(descriptors.len(), 9);
+        let taunt = descriptors.iter().find(|d| d.id == "batjocura");
+        assert!(taunt.is_some(), "canonical Batjocură descriptor is missing");
+    }
+
+    #[test]
+    fn generate_action_descriptors_produces_all_ten_current_actions() {
+        let descriptors = generate_action_descriptors(&ctx(PLAYER_TURN, 50));
+        assert_eq!(descriptors.len(), 10);
         for action in ALL_ACTIONS {
             assert!(
                 descriptors.iter().any(|d| d.intent == action),
@@ -1664,12 +1707,12 @@ mod tests {
     }
 
     #[test]
-    fn group_by_category_yields_at_most_four_groups_for_the_nine_real_actions() {
+    fn group_by_category_yields_five_groups_for_the_ten_real_actions() {
         let descriptors = generate_action_descriptors(&ctx(PLAYER_TURN, 50));
         let groups = group_by_category(&descriptors);
         assert!(
-            groups.len() <= 4,
-            "phone must show at most four primary category controls, got {}",
+            groups.len() == 5,
+            "ten registered actions must span all five generic category controls, got {}",
             groups.len()
         );
         assert_eq!(
@@ -1677,7 +1720,7 @@ mod tests {
                 .iter()
                 .map(|(_, members)| members.len())
                 .sum::<usize>(),
-            9,
+            10,
             "every descriptor must land in exactly one group"
         );
     }
@@ -1697,8 +1740,9 @@ mod tests {
                 (ActionCategory::Defense, 2),
                 (ActionCategory::Movement, 3),
                 (ActionCategory::Utility, 1),
+                (ActionCategory::Special, 1),
             ],
-            "groups must appear in CATEGORY_ORDER, skipping the empty Special group"
+            "groups must appear in CATEGORY_ORDER, including registered Special"
         );
     }
 
@@ -1715,6 +1759,7 @@ mod tests {
                 ActionCategory::Defense,
                 ActionCategory::Movement,
                 ActionCategory::Utility,
+                ActionCategory::Special,
             ]
         );
     }
@@ -1743,8 +1788,9 @@ mod tests {
             .iter()
             .find(|(category, _)| *category == ActionCategory::Special)
             .unwrap_or_else(|| panic!("Special group must appear once it has a member"));
-        assert_eq!(special.1.len(), 1);
-        assert_eq!(special.1[0].id, "test-extra-action");
+        assert_eq!(special.1.len(), 2);
+        assert_eq!(special.1[0].id, "batjocura");
+        assert_eq!(special.1[1].id, "test-extra-action");
     }
 
     #[test]

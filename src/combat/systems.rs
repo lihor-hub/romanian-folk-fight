@@ -458,6 +458,8 @@ fn enemy_turn(
     let action = if action
         .effect_restriction(&effects.0, CombatSide::Enemy)
         .is_some()
+        || (action == CombatAction::Batjocura
+            && engine::validate_taunt(me.stamina, &effects.0, CombatSide::Enemy).is_err())
     {
         CombatAction::Rest
     } else {
@@ -541,8 +543,12 @@ fn apply_action(
         // logs. Other lifecycle failures retain the existing error handling.
         Err(
             engine::ActionError::Effect(EffectError::ActionRestricted(_))
-            | engine::ActionError::ShoveUnavailable(_),
+            | engine::ActionError::ShoveUnavailable(_)
+            | engine::ActionError::TauntUnavailable(_),
         ) => return false,
+        // Taunt's conservative preflight rejection is entirely inert, even
+        // diagnostic logs. Preserve all other actions' legacy diagnostics.
+        Err(engine::ActionError::Effect(_)) if action == CombatAction::Batjocura => return false,
         Err(engine::ActionError::Effect(error)) => {
             error!("combat effect application rejected: {error:?}");
             return false;
@@ -574,6 +580,7 @@ fn apply_action(
 #[cfg(test)]
 mod tests {
     mod shove;
+    mod taunt;
     use super::*;
     use crate::arena::ArenaPlugin;
     use crate::arena::animation::FighterClip;
@@ -1100,6 +1107,7 @@ mod tests {
             restrictions: match restriction {
                 ActionRestriction::Movement => &[ActionRestriction::Movement],
                 ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                ActionRestriction::Taunts => &[ActionRestriction::Taunts],
             },
             ..FIGHT_DEBUFF
         };
@@ -1207,6 +1215,7 @@ mod tests {
                 restrictions: match restriction {
                     ActionRestriction::Movement => &[ActionRestriction::Movement],
                     ActionRestriction::Strikes => &[ActionRestriction::Strikes],
+                    ActionRestriction::Taunts => &[ActionRestriction::Taunts],
                 },
                 ..GUARD
             };

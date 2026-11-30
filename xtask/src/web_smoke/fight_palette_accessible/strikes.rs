@@ -121,10 +121,10 @@ fn validate_geometry(facts: &Facts, phone: bool) -> Result<(), String> {
     if phone {
         let p = facts.phone.as_ref().ok_or("missing phone geometry")?;
         if facts.button_count != 3
-            || p.visible_category_count != 4
+            || p.visible_category_count != 5
             || p.open_category.as_deref() != Some("strikes")
             || p.open_action_ids != ["heavy-strike", "normal-strike", "quick-strike"]
-            || p.targets.len() != 7
+            || p.targets.len() != 8
             || !p.fits_in_window
             || !p.min_target_size.is_finite()
             || p.min_target_size < 44.0
@@ -146,7 +146,7 @@ fn validate_geometry(facts: &Facts, phone: bool) -> Result<(), String> {
                 return Err("phone strike/category target clipped, small or overlapping".into());
             }
         }
-    } else if facts.button_count != 9
+    } else if facts.button_count != 10
         || !facts.fits
         || facts.phone.is_some()
         || !layout.stage.contains(&layout.palette)
@@ -335,9 +335,9 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "button_count":3,"fits":false,"focus":null,
                 "phone": {
-                    "visible_category_count":4,"open_category":"strikes",
+                    "visible_category_count":5,"open_category":"strikes",
                     "open_action_ids":["heavy-strike","normal-strike","quick-strike"],
-                    "targets":[rect(16.,708.,110.,56.),rect(140.,708.,110.,56.),rect(264.,708.,110.,56.),rect(16.,772.,83.,56.),rect(108.,772.,83.,56.),rect(200.,772.,83.,56.),rect(291.,772.,83.,56.)],
+                    "targets":[rect(16.,708.,110.,56.),rect(140.,708.,110.,56.),rect(264.,708.,110.,56.),rect(16.,772.,65.2,56.),rect(89.2,772.,65.2,56.),rect(162.4,772.,65.2,56.),rect(235.6,772.,65.2,56.),rect(308.8,772.,65.2,56.)],
                     "fits_in_window":true,"min_target_size":56.,
                     "overlaps_status_panels":false,"overlaps_fighter_region":false,"overlaps_log_panel":false
                 },

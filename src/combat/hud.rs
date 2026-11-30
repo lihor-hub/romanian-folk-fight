@@ -210,6 +210,12 @@ pub fn log_line(actor: &str, opponent: &str, event: CombatEvent) -> String {
                 format!("{actor} îl îmbrâncește pe {opponent}: {distance} unități.")
             }
         }
+        CombatEvent::Taunted { hit_penalty, .. } => format!(
+            "{actor} îl batjocorește pe {opponent}: -{hit_penalty} pp la lovire pentru următoarea acțiune."
+        ),
+        CombatEvent::TauntBackfired { hit_penalty, .. } => format!(
+            "Batjocura lui {actor} se întoarce împotriva sa: -{hit_penalty} pp la lovire pentru următoarea acțiune."
+        ),
         CombatEvent::OutOfStamina => format!("{actor} nu are destulă stamina!"),
         CombatEvent::Defeated => format!("{opponent} este învins!"),
     }

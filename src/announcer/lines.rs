@@ -42,11 +42,15 @@ pub enum LineKey {
     Defeated,
     /// `{winner}` beat the lap-1 final boss `{loser}`: the run is won.
     Victory,
+    /// Successful social penalty on the intended opponent.
+    Taunted,
+    /// Social penalty backfires on the actor.
+    TauntBackfired,
 }
 
 impl LineKey {
     /// Every key, for coverage tests and per-key bookkeeping.
-    pub const ALL: [LineKey; 14] = [
+    pub const ALL: [LineKey; 16] = [
         LineKey::FightStart,
         LineKey::BossIntro,
         LineKey::Missed,
@@ -61,6 +65,8 @@ impl LineKey {
         LineKey::OutOfStamina,
         LineKey::Defeated,
         LineKey::Victory,
+        LineKey::Taunted,
+        LineKey::TauntBackfired,
     ];
 
     /// Number of keys; sizes the announcer's last-pick table.
@@ -76,6 +82,20 @@ impl LineKey {
 /// coverage test in `super::tests` enforces it.
 pub const fn pool(key: LineKey) -> &'static [&'static str] {
     match key {
+        LineKey::Taunted => &[
+            "{actor} îl ia peste picior pe {opponent}: minus {amount} puncte la lovire!",
+            "Vorba lui {actor} îl încurcă pe {opponent}: {amount} puncte la lovire mai puțin!",
+            "{actor} face haz; {opponent} pierde {amount} puncte la lovire pentru o acțiune!",
+            "Batjocura lui {actor} prinde: {opponent} se pierde cu firea, minus {amount} puncte la lovire!",
+            "Cu o vorbă de târg, {actor} îl zăpăcește pe {opponent}: minus {amount} puncte la lovire!",
+        ],
+        LineKey::TauntBackfired => &[
+            "Batjocura se întoarce împotriva lui {actor}: minus {amount} puncte la lovire!",
+            "{actor} râde primul și se încurcă singur: minus {amount} puncte la lovire!",
+            "Vorba lui {actor} cade strâmb; chiar el pierde {amount} puncte la lovire!",
+            "{actor} se face de râs la horă: minus {amount} puncte la lovire!",
+            "Batjocură cu bucluc pentru {actor}: {amount} puncte la lovire mai puțin!",
+        ],
         LineKey::FightStart => &[
             "Doamnelor și domnilor: {actor} contra {opponent}! Lăsați sarmalele, începe!",
             "S-a deschis hora bătăii: {actor} și {opponent} intră în arenă!",
