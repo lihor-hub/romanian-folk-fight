@@ -710,6 +710,20 @@ fn exercise_desktop_focus(
     Ok(())
 }
 
+fn check_category_toggle_focus(focus: Option<&FocusSnapshot>) -> Result<(), String> {
+    if focus.is_some_and(|f| f.focused_is_category)
+        && focus.unwrap().focused_id
+            != *EXPECTED_PHONE_CATEGORY_ORDER
+                .last()
+                .expect("fixed phone category order is nonempty")
+    {
+        return Err(format!(
+            "opening {PHONE_OPEN_CATEGORY:?} unexpectedly moved focus off the category button it was on before the tap: {focus:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Phone focus assertions (#213): real-keyboard ArrowRight order over the closed
 /// category row matches [`EXPECTED_PHONE_CATEGORY_ORDER`]; opening
 /// [`PHONE_OPEN_CATEGORY`] (via the same `pressActionCategory` production
@@ -753,7 +767,7 @@ fn exercise_phone_focus(
     }
     notes.push(format!("phone closed tab order: {seen:?}"));
 
-    // Focus is now on the last category (Utility). Open Movement via the
+    // Focus is now on the exact traversal's last category (Special). Open Movement via the
     // production `pressActionCategory` toggle (the same one #199's own
     // scenario uses) -- a mouse/touch tap never moves keyboard focus by
     // itself, matching `combat::action_palette`'s
@@ -764,17 +778,9 @@ fn exercise_phone_focus(
         serde_json::json!({"cmd": "pressActionCategory", "category": PHONE_OPEN_CATEGORY}),
     )?;
     let opened = wait_for_open_category(checkpoint, PHONE_OPEN_CATEGORY)?;
-    if opened.focus.as_ref().is_some_and(|f| f.focused_is_category)
-        && opened.focus.as_ref().unwrap().focused_id != "utility"
-    {
-        return Err(format!(
-            "opening {PHONE_OPEN_CATEGORY:?} unexpectedly moved focus off the category button \
-             it was on before the tap: {:?}",
-            opened.focus
-        ));
-    }
+    check_category_toggle_focus(opened.focus.as_ref())?;
 
-    // Wrapping from Utility (last of the palette's group) passes through the
+    // Wrapping from Special (last of the palette's group) passes through the
     // HUD's ⏸ stop (#216) before reaching the newly-open action row's first
     // button, `step-forward` -- disabled at the fight's starting distance.
     press_key_and_settle(checkpoint, "ArrowRight", ENTER_SETTLE_FRAMES)?;
@@ -1184,5 +1190,31 @@ fn check_screenshot_pixels(
             "screenshot is nearly a single flat color (max channel range {variance}/255) -- \
              the fight screen likely never painted (blank canvas)"
         ));
+    }
+}
+
+#[cfg(test)]
+mod category_toggle_tests {
+    use super::*;
+    #[test]
+    fn normal_phone_toggle_retains_actual_special_from_exact_five_category_traversal() {
+        assert_eq!(
+            EXPECTED_PHONE_CATEGORY_ORDER,
+            ["strikes", "defense", "movement", "utility", "special"]
+        );
+        let actual:FocusSnapshot=serde_json::from_str(r#"{"focused_id":"special","focused_is_category":true,"focused_is_disabled":false,"focused_reason_text":null,"focus_marker_visible":true}"#).unwrap();
+        assert_eq!(EXPECTED_PHONE_CATEGORY_ORDER.last(), Some(&"special"));
+        assert!(
+            check_category_toggle_focus(Some(&actual)).is_ok(),
+            "real CI Special stayed focused; stale four-category Utility expectation must fail this regression"
+        );
+        for wrong in ["utility", "strikes"] {
+            let mut changed = actual.clone();
+            changed.focused_id = wrong.into();
+            assert!(
+                check_category_toggle_focus(Some(&changed)).is_err(),
+                "must not accept unexpected {wrong} focus after Special traversal"
+            );
+        }
     }
 }

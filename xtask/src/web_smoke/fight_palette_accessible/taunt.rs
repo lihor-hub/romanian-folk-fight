@@ -130,7 +130,7 @@ fn validate_ready(before: &Value) -> Result<(), String> {
         || f["focused_is_category"] != false
         || f["focused_is_disabled"] != false
         || f["focus_marker_visible"] != true
-        || f["focused_reason_text"] != "14% · -5 stamina"
+        || f["focused_reason_text"] != "11% · -5 stamina"
         || phone["fits_in_window"] != true
         || !phone["min_target_size"]
             .as_f64()
@@ -139,7 +139,7 @@ fn validate_ready(before: &Value) -> Result<(), String> {
         || phone["overlaps_fighter_region"] != false
         || phone["overlaps_log_panel"] != false
     {
-        return Err("actual Special/taunt must be sole visible legal14%/cost5 action in five-category phone bar, keyboard marked, min44 and no overlaps".into());
+        return Err("actual Special/taunt must be sole visible legal11%/cost5 action in five-category phone bar, keyboard marked, min44 and no overlaps".into());
     }
     let targets: Vec<Rect> =
         serde_json::from_value(phone["targets"].clone()).map_err(|e| e.to_string())?;
@@ -206,7 +206,7 @@ fn expected_owner(before: &str, recipient: &str) -> Result<(String, u64), String
 fn validate_first(before: &Value, after: &Value) -> Result<(&'static str, u64), String> {
     let (a, b) = (combat(before)?, combat(after)?);
     let (from, to) = (motion(before)?, motion(after)?);
-    let recipient = if a.next_roll < 14 { "Enemy" } else { "Player" };
+    let recipient = if a.next_roll < 11 { "Enemy" } else { "Player" };
     let (owner, id) = expected_owner(&a.owner_checkpoint, recipient)?;
     let aw = a.rng_word_pos.parse::<u128>().map_err(|e| e.to_string())?;
     let bw = b.rng_word_pos.parse::<u128>().map_err(|e| e.to_string())?;
@@ -502,7 +502,7 @@ fn exercise_phone(
     same_duel(&first, &after)?;
     summary_ready(&after, recipient, id)?;
     artifacts::write_artifact(dir,"taunt-facts.json",serde_json::to_vec_pretty(&json!({"before":before,"FIRST":first,"visible":visible,"after":after,"recipient":recipient,"chronology":chronology})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    artifacts::write_artifact(dir,"taunt-notes.log","Original normal→130→162→169 strict FIRST; LAST real pending enemy reply, real keyboard Special + Batjocură at unchanged seed20/Voinicul c3/chance14/cost5. Either sampled outcome accepted, canonical owner and actual visible Batjocorit1 negative/read-only summary checked for correct recipient; exact FIRST core endpoint frozen across layout/8heldframes/captures. Existing RNG facts prove progress then no extra held draws, NOT a promised raw-word delta. Existing actual/staged motion proves no displacement. Native separately proves exact pools/expiry/one probability sample with cloned stream/full plugins after normal intro. PNGs require parent raster inspection; no baselines accepted, no normal tween/clock repair/pool telemetry claim, no reset/new bridge/harness/workflow.\n").map_err(|e|e.to_string())?;
+    artifacts::write_artifact(dir,"taunt-notes.log","Original normal→130→162→169 strict FIRST; LAST real pending enemy reply, real keyboard Special + Batjocură at unchanged seed20/Voinicul c2/chance11/cost5. Either sampled outcome accepted, canonical owner and actual visible Batjocorit1 negative/read-only summary checked for correct recipient; exact FIRST core endpoint frozen across layout/8heldframes/captures. Existing RNG facts prove progress then no extra held draws, NOT a promised raw-word delta. Existing actual/staged motion proves no displacement. Native separately proves exact pools/expiry/one probability sample with cloned stream/full plugins after normal intro. PNGs require parent raster inspection; no baselines accepted, no normal tween/clock repair/pool telemetry claim, no reset/new bridge/harness/workflow.\n").map_err(|e|e.to_string())?;
     Ok(())
 }
 
@@ -832,26 +832,78 @@ mod tests {
             "actual continuation must check FIRST before any further observed frame"
         );
     }
-    #[test]
-    fn taunt_ready_keeps_five_categories_all_six_targets_cost_chance_and_geometry_strict() {
+    fn ready_fixture(reason: &str) -> Value {
         let (mut good, _) = pair(false);
         let rect = |x, y, width, height| json!({"x":x,"y":y,"width":width,"height":height});
         good["palette"]["button_count"] = json!(1);
-        good["palette"]["focus"] = json!({"focused_id":"batjocura","focused_is_category":false,"focused_is_disabled":false,"focus_marker_visible":true,"focused_reason_text":"14% · -5 stamina"});
+        good["palette"]["focus"] = json!({"focused_id":"batjocura","focused_is_category":false,"focused_is_disabled":false,"focus_marker_visible":true,"focused_reason_text":reason});
         good["palette"]["phone"] = json!({"visible_category_count":5,"open_category":"special","open_action_ids":["batjocura"],"fits_in_window":true,"min_target_size":56.,"overlaps_status_panels":false,"overlaps_fighter_region":false,"overlaps_log_panel":false,"targets":[rect(16.,708.,358.,56.),rect(16.,772.,65.2,56.),rect(89.2,772.,65.2,56.),rect(162.4,772.,65.2,56.),rect(235.6,772.,65.2,56.),rect(308.8,772.,65.2,56.)]});
         good["palette"]["effects"]["layout"] =
             json!({"window":rect(0.,0.,390.,844.),"palette":rect(16.,708.,358.,120.)});
+        good
+    }
+    #[test]
+    fn taunt_fixture_matches_actual_voinicul_source_not_wrong_c3_plan() {
+        let source = include_str!("../../../../src/creation/draft.rs");
+        let attrs = source
+            .split_once("Self::Voinicul => Attributes {")
+            .unwrap()
+            .1
+            .split_once("},")
+            .unwrap()
+            .0;
+        let charisma: u32 = attrs
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("carisma:"))
+            .unwrap()
+            .trim()
+            .trim_end_matches(',')
+            .parse()
+            .unwrap();
+        assert_eq!(
+            charisma, 2,
+            "unchanged authoritative Voinicul preset, not a copied mock"
+        );
+        let reason = format!("{}% · -5 stamina", (5 + 3 * charisma).min(60));
+        assert_eq!(reason, "11% · -5 stamina");
+        assert!(
+            validate_ready(&ready_fixture(&reason)).is_ok(),
+            "actual source c2 / original CI PNG 11% must be accepted, not pre-edit c3/14 assumption"
+        );
+    }
+    #[test]
+    fn taunt_zero_based_real_bridge_samples_10_success_11_backfire() {
+        assert!(
+            include_str!("../../../../src/review/effects.rs")
+                .contains("next_roll: rng.0.clone().random_range(0..100u32)")
+        );
+        for (roll, success) in [(0, true), (10, true), (11, false), (13, false), (99, false)] {
+            let (mut before, after) = pair(success);
+            before["palette"]["effects"]["next_roll"] = json!(roll);
+            assert!(
+                validate_first(&before, &after).is_ok(),
+                "real zero-based bridge sample {roll} must use chance11 without a one-based conversion"
+            );
+        }
+    }
+    #[test]
+    fn taunt_ready_keeps_five_categories_all_six_targets_cost_chance_and_geometry_strict() {
+        let good = ready_fixture("11% · -5 stamina");
         assert!(validate_ready(&good).is_ok());
         for (pointer, value) in [
             ("/palette/phone/visible_category_count", json!(4)),
             ("/palette/button_count", json!(0)),
             (
                 "/palette/focus/focused_reason_text",
-                json!("14% · -7 stamina"),
+                json!("11% · -7 stamina"),
             ),
             (
                 "/palette/focus/focused_reason_text",
                 json!("8% · -5 stamina"),
+            ),
+            (
+                "/palette/focus/focused_reason_text",
+                json!("14% · -5 stamina"),
             ),
             ("/palette/phone/targets/5/width", json!(43.)),
             ("/palette/phone/targets/5/x", json!(999.)),
