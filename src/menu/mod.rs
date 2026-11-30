@@ -630,6 +630,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.update();
         app.world_mut()
@@ -937,6 +938,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         };
         let level = Level {
             level: 3,

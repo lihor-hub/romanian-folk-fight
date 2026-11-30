@@ -64,6 +64,7 @@
 
 use std::time::{Duration, Instant};
 
+mod caster;
 mod effects;
 mod shove;
 mod strikes;
@@ -604,7 +605,7 @@ fn run_viewport(
             dir,
         ));
     }
-    // #170 is additive/LAST in this same unchanged-seed session, never a reset.
+    // #170 remains LAST in the unchanged legacy proof, before #181's new run.
     if let Err(message) = taunt::exercise(&checkpoint, viewport, &dir) {
         if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
             let _ = artifacts::write_artifact(&dir, "taunt-failure.png", png);
@@ -612,6 +613,18 @@ fn run_viewport(
         let _ = artifacts::write_artifact(&dir, "taunt-failure.log", &message);
         return Err(SmokeError::scenario(
             format!("web-smoke {SCENARIO}[{checkpoint_name}] taunt"),
+            message,
+            dir,
+        ));
+    }
+    // #181 is strictly additive: never mutate or reorder the legacy receipts.
+    if let Err(message) = caster::exercise(&checkpoint, viewport, &dir) {
+        if let Ok(png) = checkpoint.screenshot_png(viewport.width, viewport.height) {
+            let _ = artifacts::write_artifact(&dir, "caster-failure.png", png);
+        }
+        let _ = artifacts::write_artifact(&dir, "caster-failure.log", &message);
+        return Err(SmokeError::scenario(
+            format!("web-smoke {SCENARIO}[{checkpoint_name}] caster"),
             message,
             dir,
         ));

@@ -402,6 +402,18 @@ pub(super) fn handle_result_actions(
     }
 }
 
+type AllocationPools<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Health,
+        &'static mut Stamina,
+        Option<&'static mut crate::spells::Mana>,
+        Option<&'static mut crate::spells::KnownSpells>,
+    ),
+    With<PlayerFighter>,
+>;
+
 /// Runs the [`AllocateAction`] of whichever allocation button was pressed.
 /// The draft methods enforce the invariants (no overspend, never below the
 /// confirmed build), so a press that would break them is a no-op. Confirm
@@ -421,7 +433,7 @@ pub(super) fn handle_allocation_actions(
     draft: Option<ResMut<LevelUpDraft>>,
     level: Option<ResMut<Level>>,
     player: Option<ResMut<PlayerCharacter>>,
-    mut fighters: Query<(&mut Health, &mut Stamina), With<PlayerFighter>>,
+    mut fighters: AllocationPools,
     panels: Query<Entity, With<AllocationPanel>>,
     mut save_requests: MessageWriter<SaveRequested>,
 ) {
@@ -441,7 +453,9 @@ pub(super) fn handle_allocation_actions(
             }
             AllocateAction::Confirm => {
                 let attributes = draft.attributes();
-                for (mut health, mut stamina) in &mut fighters {
+                let previous = player.attributes;
+                player.caster.attributes_changed(&previous, &attributes);
+                for (mut health, mut stamina, mana, known) in &mut fighters {
                     (health.current, health.max) =
                         top_up_pool(health.current, health.max, stats::max_hp(&attributes));
                     (stamina.current, stamina.max) = top_up_pool(
@@ -449,6 +463,13 @@ pub(super) fn handle_allocation_actions(
                         stamina.max,
                         stats::max_stamina(&attributes),
                     );
+                    if let Some(mut mana) = mana {
+                        mana.max = stats::max_mana(&attributes);
+                        mana.current = player.caster.current_mana;
+                    }
+                    if let Some(mut known) = known {
+                        *known = player.caster.known;
+                    }
                 }
                 player.attributes = attributes;
                 level.unspent_points = draft.points_remaining();
@@ -559,6 +580,7 @@ mod tests {
         app.add_plugins((ArenaPlugin, CombatPlugin, ProgressionPlugin));
         app.init_resource::<ButtonInput<KeyCode>>();
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: PLAYER_ATTRIBUTES,
             appearance: crate::character::PlayerAppearance::default(),
@@ -643,6 +665,7 @@ mod tests {
     /// A confirmed default-build character for allocation tests.
     fn default_character() -> PlayerCharacter {
         PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes::default(),
             appearance: crate::character::PlayerAppearance::default(),
@@ -816,6 +839,75 @@ mod tests {
             Attributes::default(),
             "the confirmed build is the floor"
         );
+    }
+
+    #[test]
+    fn fire_allocation_real_confirmation_grants_first_access_but_never_tops_up_mana() {
+        for (magic, current) in [(0, 0), (1, 3)] {
+            let mut app = test_app();
+            let mut player = default_character();
+            player.attributes.magie = magic;
+            player.caster = crate::spells::CasterState {
+                current_mana: current,
+                known: if magic == 0 {
+                    crate::spells::KnownSpells::EMPTY
+                } else {
+                    crate::spells::KnownSpells::FIRE
+                },
+            };
+            app.insert_resource(player);
+            app.insert_resource(Level {
+                level: 2,
+                xp: 10,
+                unspent_points: 2,
+            });
+            app.insert_resource(FightOutcome::from_defeat(CombatSide::Player, 1, false));
+            set_state(&mut app, GameState::FightResult);
+            let actor = app
+                .world_mut()
+                .spawn((
+                    PlayerFighter,
+                    Health {
+                        current: 41,
+                        max: 60,
+                    },
+                    Stamina {
+                        current: 10,
+                        max: 35,
+                    },
+                    crate::spells::Mana {
+                        current,
+                        max: magic as i32 * 10,
+                    },
+                    if magic == 0 {
+                        crate::spells::KnownSpells::EMPTY
+                    } else {
+                        crate::spells::KnownSpells::FIRE
+                    },
+                ))
+                .id();
+            press_allocate_button(&mut app, AllocateAction::Increase(AttributeKind::Magie));
+            press_allocate_button(&mut app, AllocateAction::Confirm);
+            let player = app.world().resource::<PlayerCharacter>();
+            assert_eq!(player.attributes.magie, magic + 1);
+            assert_eq!(player.caster.current_mana, current);
+            assert_eq!(player.caster.known, crate::spells::KnownSpells::FIRE);
+            assert_eq!(
+                *app.world().get::<crate::spells::Mana>(actor).unwrap(),
+                crate::spells::Mana {
+                    current,
+                    max: (magic as i32 + 1) * 10
+                }
+            );
+            assert_eq!(
+                *app.world()
+                    .get::<crate::spells::KnownSpells>(actor)
+                    .unwrap(),
+                crate::spells::KnownSpells::FIRE
+            );
+            assert_eq!(app.world().get::<Health>(actor).unwrap().current, 41);
+            assert_eq!(app.world().get::<Stamina>(actor).unwrap().current, 10);
+        }
     }
 
     #[test]

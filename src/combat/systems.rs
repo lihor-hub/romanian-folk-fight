@@ -178,7 +178,7 @@ impl Plugin for CombatPlugin {
                     (
                         hud::update_bar_fills,
                         hud::update_labels,
-                        hud::update_log_text,
+                        hud::update_log_text.after(crate::ui_widgets::ScrollInputSet),
                         hud::sync_hud_palette,
                         hud::sync_hud_panel_alpha,
                     ),
@@ -217,6 +217,8 @@ type FighterComponents<'w, 's, Side, OtherSide> = Query<
         &'static Equipment,
         &'static mut Health,
         &'static mut Stamina,
+        &'static mut crate::spells::Mana,
+        &'static crate::spells::KnownSpells,
     ),
     (With<Side>, Without<OtherSide>),
 >;
@@ -347,8 +349,21 @@ fn resolve_player_action(
     mut lifecycle: MessageWriter<EffectLifecycleEvent>,
     mut player: PlayerQuery,
     mut enemy: EnemyQuery,
+    mut player_run: Option<ResMut<crate::creation::PlayerCharacter>>,
 ) {
     let (Some(mut turn), Some(mut rng), Some(mut effects)) = (turn, rng, effects) else {
+        for PlayerActionEvent(action) in actions.read().copied() {
+            if let CombatAction::Cast(spell) = action {
+                log.write(CombatLogEvent {
+                    actor: CombatSide::Player,
+                    action,
+                    event: CombatEvent::OutOfMana {
+                        spell,
+                        reason: crate::spells::CastRejection::NotLiveDuel,
+                    },
+                });
+            }
+        }
         return;
     };
     let mut presentation = presentation;
@@ -356,15 +371,52 @@ fn resolve_player_action(
         .as_deref()
         .is_some_and(CombatPresentation::is_busy)
     {
-        for _ in actions.read() {}
+        for PlayerActionEvent(action) in actions.read().copied() {
+            if let CombatAction::Cast(spell) = action {
+                let reason = if turn.over {
+                    crate::spells::CastRejection::NotLiveDuel
+                } else if turn.side != CombatSide::Player {
+                    crate::spells::CastRejection::WrongTurn
+                } else {
+                    crate::spells::CastRejection::Busy
+                };
+                log.write(CombatLogEvent {
+                    actor: CombatSide::Player,
+                    action,
+                    event: CombatEvent::OutOfMana { spell, reason },
+                });
+            }
+        }
         return;
     }
     for PlayerActionEvent(action) in actions.read().copied() {
         if turn.side != CombatSide::Player || turn.over {
+            if let CombatAction::Cast(spell) = action {
+                let reason = if turn.over {
+                    crate::spells::CastRejection::NotLiveDuel
+                } else {
+                    crate::spells::CastRejection::WrongTurn
+                };
+                log.write(CombatLogEvent {
+                    actor: CombatSide::Player,
+                    action,
+                    event: CombatEvent::OutOfMana { spell, reason },
+                });
+            }
             continue;
         }
         let (Ok(player), Ok(enemy)) = (player.single_mut(), enemy.single_mut()) else {
-            return;
+            if let CombatAction::Cast(spell) = action {
+                log.write(CombatLogEvent {
+                    actor: CombatSide::Player,
+                    action,
+                    event: CombatEvent::OutOfMana {
+                        spell,
+                        reason: crate::spells::CastRejection::InvalidCasterState,
+                    },
+                });
+            }
+            continue;
         };
         if !apply_action(
             action,
@@ -377,8 +429,9 @@ fn resolve_player_action(
             &mut rng,
             &mut log,
             &mut lifecycle,
+            player_run.as_deref_mut(),
         ) {
-            return;
+            continue;
         }
         if let Some(presentation) = presentation.as_deref_mut() {
             presentation.start();
@@ -402,6 +455,7 @@ fn enemy_turn(
     mut player: PlayerQuery,
     mut enemy: EnemyQuery,
     profile: Query<&AiProfile, With<EnemyFighter>>,
+    mut player_run: Option<ResMut<crate::creation::PlayerCharacter>>,
 ) {
     let (Some(mut turn), Some(mut rng), Some(mut effects)) = (turn, rng, effects) else {
         return;
@@ -476,6 +530,7 @@ fn enemy_turn(
         &mut rng,
         &mut log,
         &mut lifecycle,
+        player_run.as_deref_mut(),
     ) {
         return;
     }
@@ -490,15 +545,21 @@ type FighterItem<'a> = (
     &'a Equipment,
     Mut<'a, Health>,
     Mut<'a, Stamina>,
+    Mut<'a, crate::spells::Mana>,
+    &'a crate::spells::KnownSpells,
 );
 
 /// Snapshots base components and equipment, never temporary state. The owner
 /// projects effective stats for AI reads and for the resolver independently.
 fn snapshot(fighter: &FighterItem) -> engine::FighterState {
-    let (attributes, equipment, hp, stamina) = fighter;
+    let (attributes, equipment, hp, stamina, mana, known) = fighter;
     engine::FighterState {
         hp: hp.current,
         stamina: stamina.current,
+        mana: mana.current,
+        max_mana: mana.max,
+        base_magie: attributes.magie,
+        known_spells: **known,
         attributes: **attributes,
         damage_bonus: equipment.total_damage_bonus(),
         armor: equipment.total_armor(),
@@ -523,11 +584,27 @@ fn apply_action(
     rng: &mut CombatRng,
     log: &mut MessageWriter<CombatLogEvent>,
     lifecycle: &mut MessageWriter<EffectLifecycleEvent>,
+    player_run: Option<&mut crate::creation::PlayerCharacter>,
 ) -> bool {
+    if let CombatAction::Cast(spell) = action
+        && (turn.over || turn.side != actor_side)
+    {
+        let reason = if turn.over {
+            crate::spells::CastRejection::NotLiveDuel
+        } else {
+            crate::spells::CastRejection::WrongTurn
+        };
+        log.write(CombatLogEvent {
+            actor: actor_side,
+            action,
+            event: CombatEvent::OutOfMana { spell, reason },
+        });
+        return false;
+    }
     let mut actor_state = snapshot(&actor);
     let mut target_state = snapshot(&target);
-    let (_, _, mut actor_hp, mut actor_stamina) = actor;
-    let (_, _, mut target_hp, mut target_stamina) = target;
+    let (_, _, mut actor_hp, mut actor_stamina, mut actor_mana, _) = actor;
+    let (_, _, mut target_hp, mut target_stamina, mut target_mana, _) = target;
 
     let resolution = engine::resolve_action_positioned(
         &mut actor_state,
@@ -539,6 +616,14 @@ fn apply_action(
     );
     let resolution = match resolution {
         Ok(resolution) => resolution,
+        Err(engine::ActionError::CastUnavailable { spell, reason }) => {
+            log.write(CombatLogEvent {
+                actor: actor_side,
+                action,
+                event: CombatEvent::OutOfMana { spell, reason },
+            });
+            return false;
+        }
         // A normal legality rejection is inert, including diagnostic/combat
         // logs. Other lifecycle failures retain the existing error handling.
         Err(
@@ -560,6 +645,21 @@ fn apply_action(
     actor_stamina.current = actor_state.stamina;
     target_hp.current = target_state.hp;
     target_stamina.current = target_state.stamina;
+    actor_mana.current = actor_state.mana;
+    target_mana.current = target_state.mana;
+    // Update the persistent run record in this SAME accepted application,
+    // before result/autosave consumers can observe the resolved duel.
+    if let Some(run) = player_run {
+        let state = if actor_side == CombatSide::Player {
+            actor_state
+        } else {
+            target_state
+        };
+        run.caster = crate::spells::CasterState {
+            current_mana: state.mana,
+            known: state.known_spells,
+        };
+    }
     if events.contains(&CombatEvent::Defeated) {
         turn.over = true;
     }
@@ -579,6 +679,7 @@ fn apply_action(
 
 #[cfg(test)]
 mod tests {
+    mod fire_spell;
     mod shove;
     mod taunt;
     use super::*;
@@ -615,6 +716,14 @@ mod tests {
     }
 
     fn test_app_with(attributes: Attributes) -> App {
+        test_app_with_build(attributes, crate::spells::CasterState::default(), 0)
+    }
+
+    fn test_app_with_build(
+        attributes: Attributes,
+        caster: crate::spells::CasterState,
+        opponent: usize,
+    ) -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, CorePlugin, FlowPlugin));
         app.add_plugins((ArenaPlugin, CombatPlugin));
@@ -623,6 +732,7 @@ mod tests {
             .resource_mut::<Time<Virtual>>()
             .set_max_delta(Duration::from_secs(10));
         app.insert_resource(PlayerCharacter {
+            caster,
             name: "Făt-Frumos".to_string(),
             attributes,
             appearance: crate::character::PlayerAppearance::default(),
@@ -631,6 +741,9 @@ mod tests {
             ),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
+        if opponent != 0 {
+            app.insert_resource(crate::roster::LadderProgress(opponent));
+        }
         app.update();
         app.world_mut()
             .resource_mut::<NextState<GameState>>()
@@ -1057,6 +1170,9 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct RejectedDuelState {
         pools: ((i32, i32), (i32, i32)),
+        caster_pools: (crate::spells::Mana, crate::spells::Mana),
+        knowledge: (crate::spells::KnownSpells, crate::spells::KnownSpells),
+        run_caster: Option<crate::spells::CasterState>,
         attributes: (Attributes, Attributes),
         positions: DuelPositions,
         turn: CombatTurn,
@@ -1080,6 +1196,30 @@ mod tests {
         );
         RejectedDuelState {
             pools: (player_pools(app), enemy_pools(app)),
+            caster_pools: (
+                *app.world_mut()
+                    .query_filtered::<&crate::spells::Mana, With<PlayerFighter>>()
+                    .single(app.world())
+                    .unwrap(),
+                *app.world_mut()
+                    .query_filtered::<&crate::spells::Mana, With<EnemyFighter>>()
+                    .single(app.world())
+                    .unwrap(),
+            ),
+            knowledge: (
+                *app.world_mut()
+                    .query_filtered::<&crate::spells::KnownSpells, With<PlayerFighter>>()
+                    .single(app.world())
+                    .unwrap(),
+                *app.world_mut()
+                    .query_filtered::<&crate::spells::KnownSpells, With<EnemyFighter>>()
+                    .single(app.world())
+                    .unwrap(),
+            ),
+            run_caster: app
+                .world()
+                .get_resource::<PlayerCharacter>()
+                .map(|player| player.caster),
             attributes,
             positions: positions(app),
             turn: turn(app),
@@ -1108,6 +1248,7 @@ mod tests {
                 ActionRestriction::Movement => &[ActionRestriction::Movement],
                 ActionRestriction::Strikes => &[ActionRestriction::Strikes],
                 ActionRestriction::Taunts => &[ActionRestriction::Taunts],
+                ActionRestriction::Spells => &[ActionRestriction::Spells],
             },
             ..FIGHT_DEBUFF
         };
@@ -1135,14 +1276,25 @@ mod tests {
     }
 
     fn base_rule_snapshot<M: Component>(app: &mut App) -> engine::FighterState {
-        let (attributes, equipment, hp, stamina) = app
+        let (attributes, equipment, hp, stamina, mana, known) = app
             .world_mut()
-            .query_filtered::<(&Attributes, &Equipment, &Health, &Stamina), With<M>>()
+            .query_filtered::<(
+                &Attributes,
+                &Equipment,
+                &Health,
+                &Stamina,
+                &crate::spells::Mana,
+                &crate::spells::KnownSpells,
+            ), With<M>>()
             .single(app.world())
             .unwrap();
         engine::FighterState {
             hp: hp.current,
             stamina: stamina.current,
+            mana: mana.current,
+            max_mana: mana.max,
+            base_magie: attributes.magie,
+            known_spells: *known,
             attributes: *attributes,
             damage_bonus: equipment.total_damage_bonus(),
             armor: equipment.total_armor(),
@@ -1216,6 +1368,7 @@ mod tests {
                     ActionRestriction::Movement => &[ActionRestriction::Movement],
                     ActionRestriction::Strikes => &[ActionRestriction::Strikes],
                     ActionRestriction::Taunts => &[ActionRestriction::Taunts],
+                    ActionRestriction::Spells => &[ActionRestriction::Spells],
                 },
                 ..GUARD
             };

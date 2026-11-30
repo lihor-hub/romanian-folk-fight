@@ -21,6 +21,7 @@ pub mod roster;
 pub mod save;
 pub mod settings;
 pub mod shop;
+pub mod spells;
 pub mod theme;
 pub mod town;
 pub mod ui_widgets;
@@ -39,6 +40,7 @@ impl Plugin for GamePlugin {
         app.add_plugins(menu::MenuPlugin);
         app.add_plugins(creation::CreationPlugin);
         app.add_plugins(items::ItemsPlugin);
+        app.add_plugins(spells::SpellsPlugin);
         app.add_plugins(arena::ArenaPlugin);
         app.add_plugins(combat::CombatPlugin);
         app.add_plugins(announcer::AnnouncerPlugin);

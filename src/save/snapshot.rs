@@ -120,7 +120,10 @@ use crate::shop::{OwnedItems, PlayerEquipment};
 /// The version written into every save produced by this build; loads of any
 /// other value either migrate forward (if older and known, see [`Migrate`])
 /// or are discarded (if unknown/newer).
-pub const CURRENT_VERSION: u32 = 5;
+mod v5;
+use v5::SnapshotV5;
+
+pub const CURRENT_VERSION: u32 = 6;
 
 /// Serde mirror of [`Attributes`] (eight attributes since v3/#128); the
 /// character model stays serde-free.
@@ -488,9 +491,9 @@ struct SnapshotV4 {
 }
 
 impl Migrate for SnapshotV4 {
-    type Next = SaveGame;
+    type Next = SnapshotV5;
 
-    fn migrate(self) -> SaveGame {
+    fn migrate(self) -> SnapshotV5 {
         let campaign_seed = CampaignSeed::default();
         let ladder = LadderProgress(self.ladder_progress);
         let seeded_opponent =
@@ -503,8 +506,8 @@ impl Migrate for SnapshotV4 {
                         None
                     }
                 });
-        SaveGame {
-            version: CURRENT_VERSION,
+        SnapshotV5 {
+            version: 5,
             name: self.name,
             attrs: self.attrs,
             appearance: self.appearance,
@@ -579,6 +582,10 @@ pub struct SaveGame {
     /// New in v2 (#193): see [`ResumeDestination`].
     #[serde(default)]
     pub resume_destination: ResumeDestination,
+    /// Stable catalog identities in canonical order; required in v6.
+    pub known_spells: Vec<crate::spells::SpellId>,
+    /// Depleted mana survives safe checkpoints; maximum is base-derived.
+    pub current_mana: i32,
 }
 
 impl SaveGame {
@@ -630,6 +637,8 @@ impl SaveGame {
             campaign_seed: campaign_seed.0,
             seeded_opponent: prepared_encounter.map(|prepared| Box::new(prepared.0.clone())),
             resume_destination,
+            known_spells: player.caster.known.ids().collect(),
+            current_mana: player.caster.current_mana,
         }
     }
 
@@ -665,17 +674,24 @@ impl SaveGame {
                 .migrate()
                 .migrate()
                 .migrate()
+                .migrate()
                 .migrate(),
             2 => serde_json::from_str::<SnapshotV2>(json)
                 .map_err(|_| SnapshotLoadError::Invalid)?
+                .migrate()
                 .migrate()
                 .migrate()
                 .migrate(),
             3 => serde_json::from_str::<SnapshotV3>(json)
                 .map_err(|_| SnapshotLoadError::Invalid)?
                 .migrate()
+                .migrate()
                 .migrate(),
             4 => serde_json::from_str::<SnapshotV4>(json)
+                .map_err(|_| SnapshotLoadError::Invalid)?
+                .migrate()
+                .migrate(),
+            5 => serde_json::from_str::<SnapshotV5>(json)
                 .map_err(|_| SnapshotLoadError::Invalid)?
                 .migrate(),
             CURRENT_VERSION => {
@@ -717,17 +733,33 @@ impl SaveGame {
             );
             return Err(SnapshotLoadError::Invalid);
         }
+        save.caster_state()?;
         Ok(save)
     }
 
-    /// The saved [`PlayerCharacter`].
-    pub fn player_character(&self) -> PlayerCharacter {
-        PlayerCharacter {
+    fn caster_state(&self) -> Result<crate::spells::CasterState, SnapshotLoadError> {
+        let known = crate::spells::KnownSpells::from_ids(self.known_spells.iter().copied())
+            .map_err(|_| SnapshotLoadError::Invalid)?;
+        let caster = crate::spells::CasterState {
+            current_mana: self.current_mana,
+            known,
+        };
+        if !caster.validate(&self.attrs.into()) {
+            return Err(SnapshotLoadError::Invalid);
+        }
+        Ok(caster)
+    }
+
+    /// The saved [`PlayerCharacter`], without repairing invalid caster data.
+    /// Direct callers receive the same validation failure as the loader.
+    pub fn player_character(&self) -> Result<PlayerCharacter, SnapshotLoadError> {
+        Ok(PlayerCharacter {
+            caster: self.caster_state()?,
             name: self.name.clone(),
             attributes: self.attrs.into(),
             appearance: self.appearance,
             definition: self.definition.as_ref().clone(),
-        }
+        })
     }
 
     /// The saved [`Level`].
@@ -799,7 +831,12 @@ impl SaveGame {
     /// place, entering the resumed screen (today always
     /// [`crate::core::GameState::Fight`]) continues the run exactly.
     pub fn restore(&self, commands: &mut Commands) {
-        commands.insert_resource(self.player_character());
+        // Defend direct callers too: never publish a partially valid caster.
+        let Ok(player) = self.player_character() else {
+            warn!("invalid caster snapshot; refusing restoration");
+            return;
+        };
+        commands.insert_resource(player);
         commands.insert_resource(self.level());
         commands.insert_resource(self.wallet());
         commands.insert_resource(self.lifetime_earnings());
@@ -861,6 +898,7 @@ pub(crate) mod tests {
             accent: AccentColor::Gold,
         };
         let player = PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes {
                 putere: 5,
@@ -900,6 +938,164 @@ pub(crate) mod tests {
             PlayerEquipment(equipment),
             ladder,
         )
+    }
+
+    #[test]
+    fn migrate_caster_state_immediate_v5_predecessor_trains_without_free_mana() {
+        // Exact production-v5 serialization retained from the genuine RED,
+        // not a v6 payload relabeled as its predecessor.
+        let json = include_str!("../../tests/fixtures/save-v5-caster.json");
+        let loaded = SaveGame::load(json).unwrap();
+        assert_eq!(loaded.version, 6);
+        let caster = loaded.player_character().unwrap().caster;
+        assert_eq!(
+            caster.current_mana, 0,
+            "migration grants access, not free mana"
+        );
+        assert!(
+            caster
+                .known
+                .contains(crate::spells::SpellId::DescantecDeFoc),
+            "positive-magic v5 save must migrate starting fire knowledge"
+        );
+    }
+
+    #[test]
+    fn migrate_caster_state_roundtrip_retains_depleted_current_mana_and_knowledge() {
+        let (mut player, level, wallet, lifetime, owned, equipment, ladder) = sample_run();
+        player.attributes.magie = 5;
+        player.caster = crate::spells::CasterState {
+            current_mana: 3,
+            known: crate::spells::KnownSpells::FIRE,
+        };
+        let save = SaveGame::capture(
+            &player,
+            &level,
+            &wallet,
+            &lifetime,
+            &owned,
+            &equipment,
+            &ladder,
+            CampaignSeed::default(),
+            None,
+            ResumeDestination::Town,
+        );
+        let restored = SaveGame::load(&save.to_json().unwrap())
+            .unwrap()
+            .player_character()
+            .unwrap();
+        assert_eq!(
+            restored.caster, player.caster,
+            "snapshot must retain depleted mana, not refill or erase it"
+        );
+    }
+
+    #[test]
+    fn migrate_caster_state_current_v6_rejects_missing_forged_or_out_of_cap_fields() {
+        let mut source = sample_save();
+        source.attrs.magie = 5;
+        source.known_spells = vec![crate::spells::SpellId::DescantecDeFoc];
+        source.current_mana = 3;
+        let valid = serde_json::to_value(&source).unwrap();
+        assert!(SaveGame::load(&valid.to_string()).is_ok());
+        for field in ["known_spells", "current_mana"] {
+            let mut bad = valid.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                SaveGame::load(&bad.to_string()),
+                Err(SnapshotLoadError::Invalid),
+                "missing {field}"
+            );
+        }
+        for (field, value) in [
+            ("known_spells", serde_json::json!(["forged-fire"])),
+            (
+                "known_spells",
+                serde_json::json!(["descantec-de-foc", "descantec-de-foc"]),
+            ),
+            (
+                "known_spells",
+                serde_json::json!({"descantec-de-foc": true}),
+            ),
+            ("current_mana", serde_json::json!(-1)),
+            ("current_mana", serde_json::json!(51)),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert_eq!(
+                SaveGame::load(&bad.to_string()),
+                Err(SnapshotLoadError::Invalid)
+            );
+        }
+        let mut noncaster = valid;
+        noncaster["attrs"]["magie"] = serde_json::json!(0);
+        noncaster["current_mana"] = serde_json::json!(0);
+        assert_eq!(
+            SaveGame::load(&noncaster.to_string()),
+            Err(SnapshotLoadError::Invalid),
+            "forged knowledge on magic0"
+        );
+        noncaster["known_spells"] = serde_json::json!([]);
+        noncaster["current_mana"] = serde_json::json!(1);
+        assert_eq!(
+            SaveGame::load(&noncaster.to_string()),
+            Err(SnapshotLoadError::Invalid),
+            "forged mana on magic0"
+        );
+        noncaster["current_mana"] = serde_json::json!(0);
+        assert!(SaveGame::load(&noncaster.to_string()).is_ok());
+    }
+
+    #[test]
+    fn migrate_caster_state_v5_noncaster_and_repeated_v6_load_do_not_refill() {
+        let mut v5: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/save-v5-caster.json")).unwrap();
+        v5["attrs"]["magie"] = serde_json::json!(0);
+        let noncaster = SaveGame::load(&v5.to_string()).unwrap();
+        assert_eq!(
+            noncaster.player_character().unwrap().caster,
+            crate::spells::CasterState::default()
+        );
+        let mut trained =
+            SaveGame::load(include_str!("../../tests/fixtures/save-v5-caster.json")).unwrap();
+        trained.current_mana = 3;
+        for _ in 0..3 {
+            let previous = trained.clone();
+            trained = SaveGame::load(&trained.to_json().unwrap()).unwrap();
+            assert_eq!(trained, previous);
+        }
+    }
+
+    #[test]
+    fn migrate_caster_state_restore_reset_and_direct_invalid_restore_are_atomic() {
+        let mut save =
+            SaveGame::load(include_str!("../../tests/fixtures/save-v5-caster.json")).unwrap();
+        save.current_mana = 3;
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        save.restore(&mut Commands::new(&mut queue, &world));
+        queue.apply(&mut world);
+        assert_eq!(world.resource::<PlayerCharacter>().caster.current_mana, 3);
+        assert!(
+            world
+                .resource::<PlayerCharacter>()
+                .caster
+                .known
+                .contains(crate::spells::SpellId::DescantecDeFoc)
+        );
+        let before = world.resource::<PlayerCharacter>().clone();
+        save.current_mana = 51;
+        assert_eq!(
+            save.player_character(),
+            Err(SnapshotLoadError::Invalid),
+            "direct conversion must not silently replace invalid mana/knowledge with defaults"
+        );
+        save.restore(&mut Commands::new(&mut queue, &world));
+        queue.apply(&mut world);
+        assert_eq!(*world.resource::<PlayerCharacter>(), before);
+        reset(&mut Commands::new(&mut queue, &world));
+        queue.apply(&mut world);
+        assert!(world.get_resource::<PlayerCharacter>().is_none());
     }
 
     /// A sample save whose resume destination is [`ResumeDestination::Fight`]
@@ -1081,7 +1277,7 @@ pub(crate) mod tests {
         .expect("plain data serializes");
         let restored = SaveGame::from_json(&json).expect("own JSON loads");
 
-        assert_eq!(restored.player_character().definition, expected);
+        assert_eq!(restored.player_character().unwrap().definition, expected);
     }
 
     #[test]
@@ -1134,7 +1330,7 @@ pub(crate) mod tests {
         .to_json()
         .expect("plain data serializes");
         let save = SaveGame::from_json(&json).expect("own JSON loads");
-        assert_eq!(save.player_character(), player);
+        assert_eq!(save.player_character().unwrap(), player);
         assert_eq!(save.level(), level);
         assert_eq!(save.wallet(), wallet);
         assert_eq!(save.lifetime_earnings(), lifetime_earnings);
@@ -1251,7 +1447,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_exact_v1_fixture_migrates_through_the_whole_chain_to_v5() {
+    fn an_exact_v1_fixture_migrates_through_the_whole_chain_to_v6() {
         let migrated = SaveGame::from_json(exact_v1_fixture()).expect("v1 fixture migrates");
         assert_eq!(migrated.version, CURRENT_VERSION);
         // Every v1 field is carried over verbatim — no v1 field is lost.
@@ -1318,7 +1514,7 @@ pub(crate) mod tests {
         let json = r#"{"version":3,"name":"Ileana Cosânzeana","attrs":{"putere":2,"agilitate":4,"vitalitate":3,"noroc":5,"atac":2,"aparare":3,"carisma":4,"magie":1},"appearance":{"skin_tone":"deep","build":"lean","hair":"long","accent":"storm"},"level":3,"xp":75,"unspent_points":2,"wallet":140,"lifetime_earnings":260,"owned_items":[],"equipped":[],"ladder_progress":7,"lap":1,"resume_destination":"fight"}"#;
 
         let migrated = SaveGame::from_json(json).expect("v3 fixture migrates");
-        let player = migrated.player_character();
+        let player = migrated.player_character().unwrap();
 
         assert_eq!(migrated.version, CURRENT_VERSION);
         assert_eq!(
@@ -1440,7 +1636,7 @@ pub(crate) mod tests {
         let save = SaveGame::from_json(json).expect("old v1 save still loads");
         assert_eq!(save.appearance, PlayerAppearance::default());
         assert_eq!(
-            save.player_character().appearance,
+            save.player_character().unwrap().appearance,
             PlayerAppearance::default()
         );
     }
@@ -1477,7 +1673,7 @@ pub(crate) mod tests {
     fn reset_restores_every_owned_resource_to_its_fresh_run_value() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
-        app.insert_resource(sample_save().player_character());
+        app.insert_resource(sample_save().player_character().unwrap());
         app.insert_resource(Level {
             level: 9,
             xp: 40,

@@ -1,0 +1,940 @@
+//! #181 additive tail ONLY after every original legacy receipt. Real keys,
+//! existing read-only facts/save, existing pause cleanup; no state/RNG/time jumps.
+use super::*;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::Path;
+#[path = "caster_review_tests.rs"]
+#[cfg(test)]
+mod review_tests;
+
+fn validate_first_cast(before: &Value, first: &Value) -> Result<(), String> {
+    let a = core(before);
+    let b = core(first);
+    unchanged_motion(before, first)?;
+    if a["turn"] != PLAYER
+        || a["busy"] != false
+        || b["busy"] != true
+        || b["turn"] != ENEMY
+        || b["word"] != a["word"]
+        || b["next"] != a["next"]
+    {
+        return Err(format!(
+            "FIRST Cast wrong turn or consumed RNG: before={a} FIRST={b}"
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_first_cast(
+    before: &Value,
+    trace: &mut Vec<Value>,
+    mut next: impl FnMut(usize, &mut Vec<Value>) -> Result<Value, String>,
+) -> Result<Value, String> {
+    for frame in 0..FOCUS_SETTLE_MAX_FRAMES {
+        let value = next(frame, trace)?;
+        if value["palette"]["effects"]["presentation_busy"] == true {
+            trace.push(json!({"phase":"FIRST-Cast-observed-before-validation","frame":frame,"observation":value}));
+            validate_first_cast(before, &value)?;
+            return Ok(value);
+        }
+    }
+    Err("real Cast never accepted while held".into())
+}
+
+const PLAYER: &str = "CombatTurn { side: Player, over: false }";
+const ENEMY: &str = "CombatTurn { side: Enemy, over: false }";
+const CAST: &str = "cast-descantec-de-foc";
+
+// Checkpoint's EXISTING read protocol requires a JS STRING, not a remote object.
+const OBSERVATION_SCRIPT: &str = "JSON.stringify({screen:localStorage.getItem('rff_review_screen_v1'),palette:JSON.parse(localStorage.getItem('rff_review_palette_v1')),motion:JSON.parse(localStorage.getItem('rff_review_motion_v1')),a11y:JSON.parse(localStorage.getItem('rff_review_a11y_v1')),save:JSON.parse(localStorage.getItem('rff_save_v1'))})";
+fn raw_observation(checkpoint: &Checkpoint) -> Result<String, String> {
+    checkpoint
+        .eval_string(OBSERVATION_SCRIPT)?
+        .ok_or_else(|| "existing observation query returned no JSON string".into())
+}
+fn decode_observation(raw: &str) -> Result<Value, String> {
+    serde_json::from_str(raw)
+        .map_err(|error| format!("observation decode failed: {error}; ORIGINAL raw string: {raw}"))
+}
+fn observe(checkpoint: &Checkpoint) -> Result<Value, String> {
+    decode_observation(&raw_observation(checkpoint)?)
+}
+fn record_observation(
+    checkpoint: &Checkpoint,
+    trace: &mut Vec<Value>,
+    phase: &str,
+) -> Result<Value, String> {
+    let raw = raw_observation(checkpoint)?;
+    // Retain the actual available wire string BEFORE attempting JSON decoding.
+    trace.push(json!({"phase":phase,"raw_json_before_decode":raw}));
+    decode_observation(&raw)
+}
+fn core(value: &Value) -> Value {
+    let effects = &value["palette"]["effects"];
+    json!({"owner":effects["owner_checkpoint"],"word":effects["rng_word_pos"],"next":effects["next_roll"],"turn":effects["turn"],"busy":effects["presentation_busy"],"motion":value["motion"]})
+}
+fn ready(value: &Value) -> bool {
+    value["screen"] == "Fight"
+        && value["palette"]["effects"]["turn"] == PLAYER
+        && value["palette"]["effects"]["presentation_busy"] == false
+}
+fn next_focus(checkpoint: &Checkpoint) -> Result<Value, String> {
+    let before = observe(checkpoint)?["a11y"]["focused_entity"].clone();
+    checkpoint.press_key("ArrowRight")?;
+    for _ in 0..FOCUS_SETTLE_MAX_FRAMES {
+        checkpoint.wait_for_frame()?;
+        let now = observe(checkpoint)?;
+        if now["a11y"]["focused_entity"] != before {
+            return Ok(now);
+        }
+    }
+    Err("real ArrowRight did not move focus; do not inject focus".into())
+}
+fn focus(checkpoint: &Checkpoint, predicate: impl Fn(&Value) -> bool) -> Result<Value, String> {
+    let mut value = observe(checkpoint)?;
+    let mut seen = HashSet::new();
+    for _ in 0..100 {
+        if predicate(&value) {
+            return Ok(value);
+        }
+        if let Some(entity) = value["a11y"]["focused_entity"].as_str()
+            && !seen.insert(entity.to_owned())
+        {
+            break;
+        }
+        value = next_focus(checkpoint)?;
+    }
+    Err(format!(
+        "requested real control absent from complete focus cycle: {value}"
+    ))
+}
+fn label(checkpoint: &Checkpoint, label: &str) -> Result<(), String> {
+    focus(checkpoint, |value| value["a11y"]["focused_label"] == label)?;
+    checkpoint.press_key("Enter")?;
+    for _ in 0..3 {
+        checkpoint.wait_for_frame()?;
+    }
+    Ok(())
+}
+fn action(checkpoint: &Checkpoint, id: &str, category: &str, phone: bool) -> Result<Value, String> {
+    if phone && observe(checkpoint)?["palette"]["phone"]["open_category"] != category {
+        focus(checkpoint, |value| {
+            value["palette"]["focus"]["focused_id"] == category
+                && value["palette"]["focus"]["focused_is_category"] == true
+        })?;
+        checkpoint.press_key("Enter")?;
+        wait_for_open_category(checkpoint, category)?;
+    }
+    focus(checkpoint, |value| {
+        value["palette"]["focus"]["focused_id"] == id
+            && value["palette"]["focus"]["focused_is_category"] == false
+    })
+}
+fn screen(checkpoint: &Checkpoint, expected: &str) -> Result<Value, String> {
+    for _ in 0..FOCUS_SETTLE_MAX_FRAMES {
+        checkpoint.wait_for_frame()?;
+        let value = observe(checkpoint)?;
+        if value["screen"] == expected {
+            return Ok(value);
+        }
+    }
+    Err(format!(
+        "natural screen transition never reached {expected}: {}",
+        observe(checkpoint)?
+    ))
+}
+fn live_boundary(checkpoint: &Checkpoint, trace: &mut Vec<Value>) -> Result<Value, String> {
+    let start = Instant::now();
+    for frame in 0..1200 {
+        checkpoint.wait_for_frame()?;
+        let value = record_observation(checkpoint, trace, "live-reply-raw-before-decode")?;
+        trace.push(
+            json!({"phase":"live-natural-reply-or-result","frame":frame,"observation":value}),
+        );
+        if ready(&value) || value["screen"] == "FightResult" {
+            return Ok(value);
+        }
+        if value["screen"] == "GameOver" || value["screen"] == "Victory" {
+            return Err(format!(
+                "unexpected natural terminal screen; no seed/policy repair: {value}"
+            ));
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            break;
+        }
+    }
+    Err("live natural reply/progression did not finish; never advance timers manually".into())
+}
+fn clock(checkpoint: &Checkpoint, paused: bool, trace: &mut Vec<Value>) -> Result<(), String> {
+    let command = json!({"cmd":"setTimePaused","paused":paused});
+    trace.push(
+        json!({"phase":"existing-clock-command","raw":command,"before":observe(checkpoint)?}),
+    );
+    send_command(checkpoint, command)?;
+    trace.push(json!({"phase":"existing-clock-command-acknowledged","paused":paused,"after":observe(checkpoint)?}));
+    Ok(())
+}
+fn png(
+    checkpoint: &Checkpoint,
+    viewport: &ViewportSpec,
+    dir: &Path,
+    name: &str,
+) -> Result<(), String> {
+    artifacts::write_artifact(
+        dir,
+        name,
+        checkpoint.screenshot_png(viewport.width, viewport.height)?,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+fn assert_build(save: &Value) -> Result<(), String> {
+    if save["version"] != 6
+        || save["attrs"]["magie"] != 5
+        || save["known_spells"] != json!(["descantec-de-foc"])
+    {
+        return Err(format!("natural Ucenic V6 build/knowledge wrong: {save}"));
+    }
+    Ok(())
+}
+fn assert_membership(value: &Value, phone: bool, width: f64, height: f64) -> Result<(), String> {
+    let palette = &value["palette"];
+    if palette["focus"]["focused_id"] != CAST || palette["focus"]["focused_is_category"] != false {
+        return Err("actual Cast ID/focus membership missing".into());
+    }
+    if !phone {
+        if palette["button_count"] != 11 || palette["fits"] != true {
+            return Err("desktop caster needs11 actions and stage fit".into());
+        }
+        return Ok(());
+    }
+    let data = &palette["phone"];
+    if data["visible_category_count"] != 6
+        || palette["button_count"] != 1
+        || data["open_category"] != "spells"
+        || data["open_action_ids"] != json!([CAST])
+        || data["fits_in_window"] != true
+        || data["min_target_size"]
+            .as_f64()
+            .is_none_or(|n| !n.is_finite() || n < 44.)
+    {
+        return Err(
+            "phone caster must expose6 categories/one exact Cast and44px/window fit".into(),
+        );
+    }
+    for key in [
+        "overlaps_status_panels",
+        "overlaps_fighter_region",
+        "overlaps_log_panel",
+    ] {
+        if data[key] != false {
+            return Err(format!("phone overlap proof failed: {key}"));
+        }
+    }
+    let targets = data["targets"]
+        .as_array()
+        .ok_or("missing actual phone targets")?;
+    if targets.len() != 7 {
+        return Err("phone targets must be6 categories plus Cast".into());
+    }
+    let layout = &palette["effects"]["layout"];
+    let region = box_rect(&layout["palette"])?;
+    let window = [0., 0., width, height];
+    if box_rect(&layout["window"])? != window {
+        return Err("actual phone window differs from requested viewport".into());
+    }
+    let mut obstacles = Vec::new();
+    let panels = layout["panels"]
+        .as_array()
+        .filter(|items| items.len() == 2)
+        .ok_or("missing actual two status panels")?;
+    for panel in panels {
+        obstacles.push(box_rect(&panel["rect"])?);
+    }
+    for key in ["fighters", "logs"] {
+        let values = layout[key]
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| format!("missing actual {key} rectangles"))?;
+        for value in values {
+            obstacles.push(box_rect(value)?);
+        }
+    }
+    let mut actual = Vec::new();
+    for target in targets {
+        let rect = box_rect(target)?;
+        if rect[2] < 44.
+            || rect[3] < 44.
+            || !contains_rect(window, rect)
+            || !contains_rect(region, rect)
+        {
+            return Err(format!(
+                "clipped/small/outside actual phone target: {target}"
+            ));
+        }
+        if obstacles
+            .iter()
+            .any(|obstacle| overlaps_rect(*obstacle, rect))
+        {
+            return Err("actual phone target overlaps status/fighter/log geometry".into());
+        }
+        for other in &actual {
+            if overlaps_rect(*other, rect) {
+                return Err("actual phone targets overlap each other".into());
+            }
+        }
+        actual.push(rect);
+    }
+    Ok(()) // phone intentionally does NOT require letterboxed-stage fit.
+}
+fn box_rect(value: &Value) -> Result<[f64; 4], String> {
+    let mut out = [0.; 4];
+    for (i, key) in ["x", "y", "width", "height"].iter().enumerate() {
+        out[i] = value[key]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("missing/nonfinite rect {key}"))?;
+    }
+    if out[2] <= 0. || out[3] <= 0. {
+        return Err("nonpositive actual target rectangle".into());
+    }
+    Ok(out)
+}
+fn contains_rect(a: [f64; 4], b: [f64; 4]) -> bool {
+    b[0] >= a[0] && b[1] >= a[1] && b[0] + b[2] <= a[0] + a[2] && b[1] + b[3] <= a[1] + a[3]
+}
+fn overlaps_rect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+fn motion(value: &Value) -> Result<Vec<f64>, String> {
+    let raw = value
+        .get("motion")
+        .ok_or("missing actual motion observation")?;
+    let mut out = Vec::new();
+    for key in [
+        "player_x",
+        "player_staged_x",
+        "enemy_x",
+        "enemy_staged_x",
+        "camera_x",
+        "camera_y",
+    ] {
+        out.push(
+            raw[key]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("missing/nonfinite actual motion {key}"))?,
+        );
+    }
+    let parallax = raw["parallax"]
+        .as_array()
+        .ok_or("missing actual parallax observation")?;
+    for layer in parallax {
+        for key in ["base_x", "x"] {
+            out.push(
+                layer[key]
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or("nonfinite/missing parallax coordinate")?,
+            );
+        }
+    }
+    Ok(out)
+}
+fn unchanged_motion(before: &Value, after: &Value) -> Result<(), String> {
+    if motion(before)? != motion(after)? {
+        return Err(
+            "FIRST/held/postcapture actual/staged fighter, camera or parallax motion changed"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn exercise(
+    checkpoint: &Checkpoint,
+    viewport: &ViewportSpec,
+    dir: &Path,
+) -> Result<(), String> {
+    let mut trace = Vec::new();
+    let result = journey(checkpoint, viewport, dir, &mut trace);
+    let saved = artifacts::write_artifact(
+        dir,
+        "caster-chronology.json",
+        serde_json::to_vec_pretty(&trace).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string());
+    match (result, saved) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(_)) => Ok(()),
+    }
+}
+fn journey(
+    checkpoint: &Checkpoint,
+    viewport: &ViewportSpec,
+    dir: &Path,
+    trace: &mut Vec<Value>,
+) -> Result<(), String> {
+    let phone = viewport.name == "phone";
+    let legacy = record_observation(checkpoint, trace, "legacy-tail-raw-before-decode")?;
+    trace.push(
+        json!({"phase":"AFTER-immutable-normal-130-162-169-170-receipts","observation":legacy}),
+    );
+    checkpoint.press_key("Escape")?;
+    for _ in 0..3 {
+        checkpoint.wait_for_frame()?;
+    }
+    label(checkpoint, "Abandonează")?;
+    screen(checkpoint, "MainMenu")?;
+    let abandoned = record_observation(checkpoint, trace, "natural-Abandon-raw-before-decode")?;
+    if !abandoned["save"].is_null() {
+        return Err(format!("natural Abandon did not clear run: {abandoned}"));
+    }
+    // Disabled Continuă intentionally remains focusable. Prove its actual
+    // keyboard activation is inert, NOT absence from the focus cycle.
+    let mut labels = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cycle_closed = false;
+    let mut value = abandoned;
+    for _ in 0..100 {
+        if let Some(id) = value["a11y"]["focused_entity"].as_str()
+            && !seen.insert(id.to_owned())
+        {
+            cycle_closed = true;
+            break;
+        }
+        if let Some(name) = value["a11y"]["focused_label"].as_str() {
+            labels.push(name.to_owned());
+        }
+        value = next_focus(checkpoint)?;
+    }
+    if !cycle_closed
+        || !labels.iter().any(|name| name == "Continuă")
+        || !labels.iter().any(|name| name == "Luptă nouă")
+    {
+        return Err(format!(
+            "Continue-false focus-cycle proof failed: {labels:?}"
+        ));
+    }
+    label(checkpoint, "Continuă")?;
+    for _ in 0..8 {
+        checkpoint.wait_for_frame()?;
+        let unchanged = record_observation(
+            checkpoint,
+            trace,
+            "disabled-Continue-Enter-raw-before-decode",
+        )?;
+        if unchanged["screen"] != "MainMenu" || !unchanged["save"].is_null() {
+            return Err(format!(
+                "disabled Continue activated or restored forfeited run: {unchanged}"
+            ));
+        }
+    }
+    trace.push(json!({"phase":"natural-Abandon-clearRun-Continuefalse","labels":labels,"observation":observe(checkpoint)?}));
+    png(checkpoint, viewport, dir, "caster-abandoned-menu.png")?;
+    // Approved cleanup ONLY after the natural forfeit + unchanged old receipts.
+    clock(checkpoint, false, trace)?;
+    label(checkpoint, "Luptă nouă")?;
+    screen(checkpoint, "CharacterCreation")?;
+    label(checkpoint, "Ucenicul Solomonar")?;
+    label(checkpoint, "Începe")?;
+    let town = screen(checkpoint, "Town")?;
+    assert_build(&town["save"])?;
+    if town["save"]["current_mana"] != 50 {
+        return Err(format!("new positive hero not full50: {town}"));
+    }
+    trace.push(json!({"phase":"natural-Ucenic-confirmed-Town-full50","observation":town}));
+    png(checkpoint, viewport, dir, "caster-town-new-run.png")?;
+    label(checkpoint, "Luptă în arenă")?;
+    screen(checkpoint, "Fight")?;
+    live_boundary(checkpoint, trace)?;
+    let spell = action(checkpoint, CAST, "spells", phone)?;
+    assert_membership(&spell, phone, viewport.width as f64, viewport.height as f64)?;
+    clock(checkpoint, true, trace)?;
+    let before = record_observation(checkpoint, trace, "first-Cast-before-raw-decode")?;
+    if !self::ready(&before) || before["palette"]["focus"]["focused_is_disabled"] != false {
+        return Err(format!("first caster not ready/affordable: {before}"));
+    }
+    png(checkpoint, viewport, dir, "caster-before-first-cast.png")?;
+    trace.push(json!({"phase":"real-cast-before-held-capture","observation":before}));
+    checkpoint.press_key("Enter")?;
+    let first = acquire_first_cast(&before, trace, |frame, trace| {
+        checkpoint.wait_for_frame()?;
+        record_observation(
+            checkpoint,
+            trace,
+            &format!("FIRST-Cast-candidate-frame-{frame}-raw-before-decode"),
+        )
+    })?;
+    let b = core(&first);
+    trace.push(json!({"phase":"FIRST-real-cast-held-no-RNG","observation":first}));
+    for frame in 1..=8 {
+        checkpoint.wait_for_frame()?;
+        let held = record_observation(checkpoint, trace, "held-Cast-raw-before-decode")?;
+        validate_first_cast(&before, &held)?;
+        if core(&held) != b {
+            return Err(format!("held Cast core drifted at frame{frame}: {held}"));
+        }
+        trace.push(json!({"phase":"cast-held-sample","frame":frame,"observation":held}));
+    }
+    png(checkpoint, viewport, dir, "caster-FIRST-after-cast.png")?;
+    let captured = record_observation(checkpoint, trace, "Cast-postcapture-raw-before-decode")?;
+    validate_first_cast(&before, &captured)?;
+    if core(&captured) != b {
+        return Err("postcapture Cast core drifted".into());
+    }
+    // Restore live time BEFORE the pending reply, fight, Rest, results or saves.
+    clock(checkpoint, false, trace)?;
+    live_boundary(checkpoint, trace)?;
+    let mut depleted = None;
+    for fight in 1..=4 {
+        for turn in 0..100 {
+            let state = observe(checkpoint)?;
+            if state["screen"] == "FightResult" {
+                break;
+            }
+            if !self::ready(&state) {
+                live_boundary(checkpoint, trace)?;
+                continue;
+            }
+            let spell = action(checkpoint, CAST, "spells", phone)?;
+            let chosen = if spell["palette"]["focus"]["focused_is_disabled"] == false {
+                CAST
+            } else {
+                let strike = action(checkpoint, "quick-strike", "strikes", phone)?;
+                if strike["palette"]["focus"]["focused_is_disabled"] == false {
+                    "quick-strike"
+                } else {
+                    action(checkpoint, "rest", "utility", phone)?;
+                    "rest"
+                }
+            };
+            trace.push(json!({"phase":"real-live-player-input","fight":fight,"turn":turn,"action":chosen,"observation":observe(checkpoint)?}));
+            checkpoint.press_key("Enter")?;
+            // Observe acceptance before looking for completion; prevents treating
+            // a stale pre-input Player snapshot as a completed reply.
+            let before_core = core(&state);
+            let mut accepted = false;
+            for _ in 0..FOCUS_SETTLE_MAX_FRAMES {
+                checkpoint.wait_for_frame()?;
+                let now = observe(checkpoint)?;
+                if core(&now) != before_core || now["screen"] != "Fight" {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                return Err(format!("real {chosen} input had no accepted endpoint"));
+            }
+            live_boundary(checkpoint, trace)?;
+        }
+        let result = screen(checkpoint, "FightResult")?;
+        assert_build(&result["save"])?;
+        trace.push(json!({"phase":"naturally-won-result-safe-V6-checkpoint","fight":fight,"observation":result}));
+        artifacts::write_artifact(
+            dir,
+            &format!("caster-result-{fight}-save.json"),
+            serde_json::to_vec_pretty(&result["save"]).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        png(
+            checkpoint,
+            viewport,
+            dir,
+            &format!("caster-result-{fight}.png"),
+        )?;
+        if result["save"]["current_mana"]
+            .as_i64()
+            .is_some_and(|mana| mana < 5)
+        {
+            depleted = Some(result["save"].clone());
+            break;
+        }
+        label(checkpoint, "Continuă")?;
+        screen(checkpoint, "Town")?;
+        label(checkpoint, "Luptă în arenă")?;
+        screen(checkpoint, "Fight")?;
+        live_boundary(checkpoint, trace)?;
+    }
+    let result_save=depleted.ok_or("four naturally won fights did not produce a depleted safe save; no seed/bounds/repair workaround")?;
+    // Use the ordinary Town checkpoint, AFTER normal next-opponent preparation,
+    // for exact reload equality; never silently ignore encounter differences.
+    label(checkpoint, "Continuă")?;
+    screen(checkpoint, "Town")?;
+    let town = record_observation(
+        checkpoint,
+        trace,
+        "depleted-Town-checkpoint-raw-before-decode",
+    )?;
+    let depleted = town["save"].clone();
+    assert_build(&depleted)?;
+    if depleted["current_mana"] != result_save["current_mana"] {
+        return Err("natural Town boundary refilled depleted mana".into());
+    }
+    artifacts::write_artifact(
+        dir,
+        "caster-depleted-town-save.json",
+        serde_json::to_vec_pretty(&depleted).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    trace.push(json!({"phase":"actual-browser-reload-from-depleted-V6","save":depleted}));
+    checkpoint.reload()?;
+    wait_for_screen(checkpoint, "MainMenu", true)?;
+    label(checkpoint, "Continuă")?;
+    let restored = screen(checkpoint, "Town")?;
+    if restored["save"] != depleted {
+        return Err(format!(
+            "reload/Continue changed depleted authoritative save: {restored}"
+        ));
+    }
+    png(checkpoint, viewport, dir, "caster-reloaded-town.png")?;
+    label(checkpoint, "Luptă în arenă")?;
+    screen(checkpoint, "Fight")?;
+    live_boundary(checkpoint, trace)?;
+    let disabled = action(checkpoint, CAST, "spells", phone)?;
+    assert_membership(
+        &disabled,
+        phone,
+        viewport.width as f64,
+        viewport.height as f64,
+    )?;
+    if disabled["palette"]["focus"]["focused_is_disabled"] != true
+        || !disabled["palette"]["focus"]["focused_reason_text"]
+            .as_str()
+            .is_some_and(|reason| reason.to_lowercase().contains("man"))
+    {
+        return Err(format!(
+            "depleted next-fight Cast must remain present and visibly mana-disabled: {disabled}"
+        ));
+    }
+    let before = core(&disabled);
+    checkpoint.press_key("Enter")?;
+    for _ in 0..8 {
+        checkpoint.wait_for_frame()?;
+        if core(&observe(checkpoint)?) != before {
+            return Err("disabled depleted Cast changed owner/turn/RNG/presentation".into());
+        }
+    }
+    png(
+        checkpoint,
+        viewport,
+        dir,
+        "caster-reloaded-next-fight-depleted.png",
+    )?;
+    let actual_a11y = capture_actual_a11y(checkpoint, dir, phone)?;
+    trace.push(json!({"phase":"reloaded-next-fight-depleted-cast-inert","observation":observe(checkpoint)?,"actual_browser_a11y":actual_a11y}));
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum ActualA11yStatus {
+    Supported,
+    UnsupportedPlatform,
+    Error,
+}
+#[derive(Debug, serde::Serialize)]
+struct ActualA11yReport {
+    status: ActualA11yStatus,
+    target: String,
+    adapter: String,
+    reason: String,
+    configuration: Value,
+    follow_up: &'static str,
+    native_engine_tree: &'static str,
+}
+const WEB_TARGET: &str = "wasm32-unknown-unknown";
+const LOCK_HASH: &str = "1f7dc248349fd82e43a179c267d44bfe341941d6ee0d9067c96c7fa1243e7450";
+const CARGO_HASH: &str = "1cb094582d55d69ada8465afec969b710bb78fea4be1970e3a359ac2315095bb";
+const HTML_HASH: &str = "1e039fcebd66bf71e2db8346c6da86100b8120626a5619a23433596179230520";
+fn actual_report(status: ActualA11yStatus, target: &str, reason: String) -> ActualA11yReport {
+    ActualA11yReport {
+        status,
+        target: target.into(),
+        adapter: if status == ActualA11yStatus::UnsupportedPlatform {
+            "accesskit_winit 0.32.2 / null.rs (audited exact configuration only)"
+        } else {
+            "unverified configuration; never infer null adapter"
+        }
+        .into(),
+        reason,
+        configuration: Value::Null,
+        follow_up: "https://github.com/lihor-hub/romanian-folk-fight/issues/428",
+        native_engine_tree: "SEPARATE generated AccessKit-tree evidence; NOT browser or native OS-adapter execution",
+    }
+}
+fn validate_actual_dom_probe(value: &Value) -> Result<(), String> {
+    if !value["url"].is_string() {
+        return Err("actual DOM url must be a string".into());
+    }
+    let nodes = value["nodes"]
+        .as_array()
+        .ok_or("actual DOM nodes must be an array")?;
+    for (index, node) in nodes.iter().enumerate() {
+        let fields = node
+            .as_object()
+            .ok_or_else(|| format!("actual DOM node{index} must be an object"))?;
+        for key in ["tag", "text"] {
+            if !fields.get(key).is_some_and(Value::is_string) {
+                return Err(format!(
+                    "actual DOM node{index}.{key} must be a present string"
+                ));
+            }
+        }
+        for key in ["role", "name", "readonly", "description"] {
+            match fields.get(key) {
+                Some(value) if value.is_string() || value.is_null() => {}
+                _ => {
+                    return Err(format!(
+                        "actual DOM node{index}.{key} must be PRESENT string or null (getAttribute contract)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn classify_actual_probe(
+    raw: Result<&str, String>,
+    lock: &str,
+    cargo: &str,
+    html: &str,
+    target: &str,
+) -> ActualA11yReport {
+    let config = json!({"cargo_lock_blake3":blake3::hash(lock.as_bytes()).to_hex().to_string(),"cargo_toml_blake3":blake3::hash(cargo.as_bytes()).to_hex().to_string(),"index_html_blake3":blake3::hash(html.as_bytes()).to_hex().to_string(),"target":target,"basis":"exact locked graph/project config; validated web bundle release/review target recipe"});
+    let error = |reason| {
+        let mut report = actual_report(ActualA11yStatus::Error, target, reason);
+        report.configuration = config.clone();
+        report
+    };
+    let raw = match raw {
+        Ok(raw) => raw,
+        Err(reason) => return error(format!("actual probe error: {reason}")),
+    };
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(reason) => return error(format!("actual raw probe decode error: {reason}")),
+    };
+    if let Err(reason) = validate_actual_dom_probe(&value) {
+        return error(format!("unexpected actual DOM probe schema: {reason}"));
+    }
+    if target != WEB_TARGET
+        || blake3::hash(lock.as_bytes()).to_hex().as_str() != LOCK_HASH
+        || blake3::hash(cargo.as_bytes()).to_hex().as_str() != CARGO_HASH
+        || blake3::hash(html.as_bytes()).to_hex().as_str() != HTML_HASH
+    {
+        return error("unknown/changed target or locked adapter/project configuration; re-audit required, NOT unsupported fallback".into());
+    }
+    let parsed: toml::Value = match toml::from_str(lock) {
+        Ok(value) => value,
+        Err(reason) => return error(format!("locked graph parse error: {reason}")),
+    };
+    let Some(packages) = parsed["package"].as_array() else {
+        return error("missing locked packages".into());
+    };
+    if !packages.iter().any(|package| {
+        package["name"].as_str() == Some("accesskit_winit")
+            && package["version"].as_str() == Some("0.32.2")
+    }) || packages
+        .iter()
+        .any(|package| package["name"].as_str() == Some("accesskit_web"))
+    {
+        return error("audited adapter package configuration mismatch".into());
+    }
+    let mut report=actual_report(ActualA11yStatus::UnsupportedPlatform,target,"Audited locked WASM selects accesskit_winit platform_impl/null.rs: activation handlers discarded, update_if_active/process_event no-op. Actual empty/unrelated DOM is retained RAW, NOT semantic PASS. No web adapter/DOM projection added; #143 accessibility acceptance remains OPEN.".into());
+    report.configuration = config;
+    report
+}
+fn capture_actual_a11y(
+    checkpoint: &Checkpoint,
+    dir: &Path,
+    phone: bool,
+) -> Result<ActualA11yReport, String> {
+    // Existing actual DOM read ONLY. No generated semantics from review facts.
+    let raw=checkpoint.eval_string("JSON.stringify({url:location.href,nodes:[...document.querySelectorAll('[role],[aria-label],[aria-readonly]')].map(n=>({tag:n.tagName,role:n.getAttribute('role'),name:n.getAttribute('aria-label'),readonly:n.getAttribute('aria-readonly'),description:n.getAttribute('aria-description'),text:n.textContent}))})").and_then(|value|value.ok_or_else(||"actual DOM query returned no string".into()));
+    let retained = match &raw {
+        Ok(value) => value.clone(),
+        Err(reason) => format!("ACTUAL PROBE ERROR (no available raw tree): {reason}"),
+    };
+    artifacts::write_artifact(dir, "caster-actual-accessibility-RAW.txt", retained)
+        .map_err(|error| error.to_string())?;
+    // Raw evidence persisted BEFORE parsing, config reads or classification.
+    let root = super::super::workspace_root();
+    let files = ["Cargo.lock", "Cargo.toml", "index.html"].map(|name| {
+        std::fs::read_to_string(root.join(name))
+            .map_err(|error| format!("reading actual {name}: {error}"))
+    });
+    let mut report = match files {
+        [Ok(lock), Ok(cargo), Ok(html)] => classify_actual_probe(
+            raw.as_deref().map_err(Clone::clone),
+            &lock,
+            &cargo,
+            &html,
+            WEB_TARGET,
+        ),
+        files => actual_report(
+            ActualA11yStatus::Error,
+            WEB_TARGET,
+            format!("cannot verify actual locked configuration: {files:?}"),
+        ),
+    };
+    if report.status == ActualA11yStatus::Supported {
+        // No currently supported web configuration is allow-listed. Keep this
+        // actual-AX validator strict for any explicitly reviewed future surface.
+        if let Err(reason) = raw
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|raw| serde_json::from_str(raw).map_err(|error| error.to_string()))
+            .and_then(|tree| validate_supported_ax(&tree, phone))
+        {
+            report = actual_report(ActualA11yStatus::Error, WEB_TARGET, reason);
+        }
+    }
+    artifacts::write_artifact(
+        dir,
+        "caster-actual-accessibility-status.json",
+        serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    match report.status {
+        ActualA11yStatus::Error => Err(report.reason),
+        ActualA11yStatus::UnsupportedPlatform => {
+            eprintln!(
+                "#181 actual WEB accessibility UNSUPPORTED (NOT PASS); native engine tree separate; {}",
+                report.follow_up
+            );
+            Ok(report)
+        }
+        ActualA11yStatus::Supported => Ok(report),
+    }
+}
+fn validate_supported_ax(raw: &Value, phone: bool) -> Result<(), String> {
+    // CDP Accessibility.getFullAXTree wire contract; NOT the DOM attribute
+    // query above, NOT review telemetry. Manual unit specimens are labeled.
+    let nodes = raw["nodes"]
+        .as_array()
+        .filter(|nodes| !nodes.is_empty())
+        .ok_or("empty/missing actual supported AX tree")?;
+    let role = |node: &Value| node["role"]["value"].as_str().map(str::to_owned);
+    let named = |node: &Value, name: &str| node["name"]["value"] == name;
+    if nodes
+        .iter()
+        .filter(|node| role(node).as_deref() == Some("button") && named(node, "Descântec de foc"))
+        .count()
+        != 1
+    {
+        return Err("actual caster button missing/duplicated in supported AX tree".into());
+    }
+    if !phone {
+        return Ok(());
+    }
+    if nodes
+        .iter()
+        .filter(|node| role(node).as_deref() == Some("button") && named(node, "Vrăji"))
+        .count()
+        != 1
+    {
+        return Err("actual phone Spells category missing/duplicated".into());
+    }
+    let logs = nodes
+        .iter()
+        .filter(|node| role(node).as_deref() == Some("log"))
+        .collect::<Vec<_>>();
+    if logs.len() != 1 {
+        return Err("supported phone requires exactly one actual Log".into());
+    }
+    let log = logs[0];
+    let instructions = "Jurnal numai pentru citire. PageUp și PageDown derulează; Home la început, End la final. Tab iese din jurnal.";
+    if !named(log, "Jurnalul luptei")
+        || log["description"]["value"] != instructions
+        || !log["properties"].as_array().is_some_and(|properties| {
+            properties.iter().any(|property| {
+                property["name"] == "readonly" && property["value"]["value"] == true
+            })
+        })
+    {
+        return Err("actual Log role/name/instructions/read-only contract missing".into());
+    }
+    let mut pending = log["childIds"]
+        .as_array()
+        .ok_or("actual Log has no content hierarchy")?
+        .clone();
+    let mut visited = HashSet::new();
+    let mut text = Vec::new();
+    while let Some(id) = pending.pop() {
+        let id = id.as_str().ok_or("invalid AX child ID")?;
+        if !visited.insert(id.to_owned()) {
+            return Err("duplicate/cyclic actual Log content".into());
+        }
+        let matches = nodes
+            .iter()
+            .filter(|node| node["nodeId"] == id)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err("missing/duplicate actual AX node ID".into());
+        }
+        let node = matches[0];
+        if role(node).as_deref() == Some("StaticText") {
+            text.push(
+                node["name"]["value"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or("empty actual Log content")?
+                    .to_owned(),
+            );
+        }
+        if let Some(children) = node["childIds"].as_array() {
+            pending.extend(children.clone());
+        }
+    }
+    if text.len() != 1
+        || nodes
+            .iter()
+            .filter(|node| role(node).as_deref() == Some("StaticText") && named(node, &text[0]))
+            .count()
+            != 1
+    {
+        return Err(
+            "actual Log requires one content projection/announcement, not duplicate text".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caster_read_protocol_uses_actual_query_string_encoding_and_captured_browser_observation() {
+        // Locks the actual script used by raw_observation, not a mock object
+        // return that would conceal Checkpoint's documented string contract.
+        assert!(OBSERVATION_SCRIPT.starts_with("JSON.stringify({"));
+        assert!(OBSERVATION_SCRIPT.ends_with("})"));
+        for key in [
+            "rff_review_screen_v1",
+            "rff_review_palette_v1",
+            "rff_review_a11y_v1",
+            "rff_save_v1",
+        ] {
+            assert!(OBSERVATION_SCRIPT.contains(key));
+        }
+        let captured = include_str!("../../../tests/fixtures/caster-legacy-observation.json");
+        let value = decode_observation(captured).unwrap();
+        assert_eq!(value["screen"], "Fight");
+        assert_eq!(value["save"]["attrs"]["magie"], 0);
+        assert_eq!(value["save"]["attrs"]["carisma"], 2);
+        assert!(ready(&value)); // Actual desktop legacy fixture endpoint, not phone170.
+        assert_eq!(core(&value)["turn"], PLAYER);
+    }
+
+    #[test]
+    fn caster_read_decode_failure_retains_the_original_available_raw_string() {
+        let raw = "{truncated actual read";
+        let error = decode_observation(raw).unwrap_err();
+        assert!(error.contains(raw));
+        assert!(error.contains("ORIGINAL raw string"));
+    }
+}

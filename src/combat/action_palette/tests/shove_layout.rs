@@ -1,6 +1,8 @@
 //! Read-only CPU production HUD layout probe; no GPU/capture/baseline changes.
 #[path = "shove_recovery.rs"]
 mod recovery;
+#[path = "spells_layout.rs"]
+mod spells;
 #[path = "taunt_layout.rs"]
 mod taunt;
 use super::*;
@@ -13,6 +15,56 @@ fn cpu_hud(width: u32, height: u32) -> App {
 }
 
 fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
+    cpu_hud_hero(
+        width,
+        height,
+        is_mobile,
+        crate::creation::HeroPreset::Voinicul,
+    )
+}
+
+fn cpu_hud_hero(
+    width: u32,
+    height: u32,
+    is_mobile: bool,
+    preset: crate::creation::HeroPreset,
+) -> App {
+    let mut app = cpu_hud_fixture(width, height, is_mobile, preset);
+    for _ in 0..12 {
+        app.update();
+    }
+    app
+}
+
+/// The same fixture before its ordinary first layout. Read-only before/after
+/// observations need no disabled authority, clock setter, or forced bounds.
+fn cpu_hud_fixture(
+    width: u32,
+    height: u32,
+    is_mobile: bool,
+    preset: crate::creation::HeroPreset,
+) -> App {
+    cpu_hud_fixture_mode(width, height, is_mobile, preset, false, 1.)
+}
+
+fn cpu_hud_pointer_fixture_scaled(
+    width: u32,
+    height: u32,
+    is_mobile: bool,
+    preset: crate::creation::HeroPreset,
+    scale: f32,
+) -> App {
+    cpu_hud_fixture_mode(width, height, is_mobile, preset, true, scale)
+}
+
+fn cpu_hud_fixture_mode(
+    width: u32,
+    height: u32,
+    is_mobile: bool,
+    preset: crate::creation::HeroPreset,
+    window_target: bool,
+    scale: f32,
+) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -23,7 +75,14 @@ fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
         bevy::a11y::AccessibilityPlugin,
         bevy::picking::DefaultPickingPlugins,
         WindowPlugin {
-            primary_window: None,
+            primary_window: window_target.then(|| Window {
+                resolution: bevy::window::WindowResolution::new(
+                    (width as f32 * scale).round() as u32,
+                    (height as f32 * scale).round() as u32,
+                )
+                .with_scale_factor_override(scale),
+                ..default()
+            }),
             exit_condition: bevy::window::ExitCondition::DontExit,
             ..default()
         },
@@ -79,18 +138,38 @@ fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
             size: Vec2::new(width as f32, height as f32),
         }
     });
-    app.world_mut().spawn((
-        Camera2d,
-        bevy::camera::RenderTarget::None {
-            size: UVec2::new(width, height),
-        },
-    ));
-    let attributes = crate::creation::HeroPreset::Voinicul.attributes();
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera2d,
+            if window_target {
+                bevy::camera::RenderTarget::Window(bevy::window::WindowRef::Primary)
+            } else {
+                bevy::camera::RenderTarget::None {
+                    size: UVec2::new(width, height),
+                }
+            },
+        ))
+        .id();
+    if window_target {
+        app.world_mut().entity_mut(camera).insert(IsDefaultUiCamera);
+    }
+    let attributes = preset.attributes();
+    let caster = crate::spells::CasterState::new_hero(&attributes);
+    app.insert_resource(crate::creation::PlayerCharacter {
+        caster,
+        name: preset.name().into(),
+        attributes,
+        appearance: preset.appearance(),
+        definition: crate::character::CharacterDefinition::legacy_human(preset.appearance()),
+    });
     app.world_mut().spawn((
         PlayerFighter,
         crate::arena::staged_fighter_transform(-30.0),
         attributes,
-        crate::character::FighterName("Voinicul".into()),
+        crate::character::FighterName(preset.name().into()),
+        crate::spells::Mana::full(&attributes),
+        caster.known,
         crate::character::Health {
             current: 90,
             max: 90,
@@ -100,11 +179,14 @@ fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
             max: 50,
         },
     ));
+    let attributes = crate::creation::HeroPreset::Voinicul.attributes();
     app.world_mut().spawn((
         EnemyFighter,
         crate::arena::staged_fighter_transform(110.0),
         attributes,
         crate::character::FighterName("Hoț de codru".into()),
+        crate::spells::Mana::full(&attributes),
+        crate::spells::KnownSpells::EMPTY,
         crate::character::Health {
             current: 70,
             max: 70,
@@ -131,9 +213,6 @@ fn cpu_hud_mode(width: u32, height: u32, is_mobile: bool) -> App {
             .after(bevy::ui::UiSystems::Layout)
             .before(bevy::transform::TransformSystems::Propagate),
     );
-    for _ in 0..12 {
-        app.update();
-    }
     app
 }
 

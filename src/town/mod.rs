@@ -720,6 +720,7 @@ mod tests {
     /// A confirmed mid-run hero, so the hub sees an active run.
     fn player_character() -> PlayerCharacter {
         PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Greuceanu".to_string(),
             attributes: Attributes {
                 putere: 6,

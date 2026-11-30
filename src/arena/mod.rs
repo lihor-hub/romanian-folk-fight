@@ -233,6 +233,10 @@ fn spawn_scene(
     scene: &SceneResources,
     asset_server: Option<&AssetServer>,
 ) {
+    if !player.caster.validate(&player.attributes) {
+        error!("invalid player caster state; refusing arena entry");
+        return;
+    }
     let ladder = ladder.map(|ladder| *ladder).unwrap_or_default();
     let opponent = ladder.opponent();
     let seeded_visual = prepared_encounter
@@ -260,7 +264,14 @@ fn spawn_scene(
         asset_server,
         None,
     );
-    commands.entity(player_fighter).insert(player.appearance);
+    commands.entity(player_fighter).insert((
+        player.appearance,
+        crate::spells::Mana {
+            current: player.caster.current_mana,
+            max: crate::character::stats::max_mana(&player.attributes),
+        },
+        player.caster.known,
+    ));
     let enemy = spawn_arena_fighter(
         &mut commands,
         ladder.display_name(),
@@ -287,7 +298,9 @@ fn spawn_scene(
     for &id in opponent.equipment {
         equipment.equip(id);
     }
-    commands.entity(enemy).insert(equipment);
+    commands
+        .entity(enemy)
+        .insert((equipment, opponent.known_spells));
     if let SeededEncounterVisual::Generated(generated) = seeded_visual {
         commands.entity(enemy).insert(generated);
     }
@@ -443,6 +456,17 @@ fn spawn_ground_distance_chip(
         TextColor(TEXT_DISABLED.with_alpha(GROUND_CHIP_ALPHA)),
         Transform::from_xyz(positions.midpoint_x(), GROUND_CHIP_Y, GROUND_CHIP_Z),
     ));
+}
+
+/// Read-only native layout fixtures stage the real caption factory too; no
+/// copied font/position formula, bridge entrypoint, or runtime behavior change.
+#[cfg(test)]
+pub(crate) fn spawn_ground_distance_chip_for_layout_probe(
+    commands: &mut Commands,
+    positions: &DuelPositions,
+    ui_font: &UiFont,
+) {
+    spawn_ground_distance_chip(commands, positions, ui_font);
 }
 
 /// Keeps the ground distance chip centered between the fighters and naming
@@ -779,6 +803,7 @@ mod tests {
 
     fn player_character() -> PlayerCharacter {
         PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: PLAYER_ATTRIBUTES,
             appearance: crate::character::PlayerAppearance::default(),
@@ -1178,6 +1203,7 @@ mod tests {
         };
         let mut app = test_app_with(
             PlayerCharacter {
+                caster: crate::spells::CasterState::default(),
                 name: "Făt-Frumos".to_string(),
                 attributes: PLAYER_ATTRIBUTES,
                 appearance,
@@ -1205,6 +1231,7 @@ mod tests {
         };
         let mut app = test_app_with(
             PlayerCharacter {
+                caster: crate::spells::CasterState::default(),
                 name: "Făt-Frumos".to_string(),
                 attributes: PLAYER_ATTRIBUTES,
                 appearance: legacy_projection,

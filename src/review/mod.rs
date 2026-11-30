@@ -2314,6 +2314,7 @@ mod tests {
             representative_paper_doll_fact(&definition, "CharacterCreation", "10v0", true);
 
         let player = crate::creation::PlayerCharacter {
+            caster: crate::spells::CasterState::new_hero(&draft.attributes()),
             name: draft.name().to_owned(),
             attributes: draft.attributes(),
             appearance: draft.appearance(),
@@ -2333,7 +2334,8 @@ mod tests {
         );
         let reloaded_player = crate::save::SaveGame::from_json(&save.to_json().unwrap())
             .unwrap()
-            .player_character();
+            .player_character()
+            .unwrap();
         let shop = representative_paper_doll_fact(&player.definition, "Shop", "20v0", true);
         let reloaded =
             representative_paper_doll_fact(&reloaded_player.definition, "Shop", "30v1", true);

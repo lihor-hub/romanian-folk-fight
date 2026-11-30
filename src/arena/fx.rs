@@ -664,7 +664,11 @@ fn spawn_combat_fx(
         event,
     } in events.read().copied()
     {
+        if matches!(event, CombatEvent::OutOfMana { .. }) {
+            continue;
+        }
         let recipient = match event {
+            CombatEvent::Cast { target, .. } => target,
             CombatEvent::Taunted { target, .. } | CombatEvent::TauntBackfired { target, .. } => {
                 target
             }
@@ -682,7 +686,12 @@ fn spawn_combat_fx(
         // fighter for landed damage. Blocked keeps its softer chip cue and
         // misses stay untouched, so the pop is a reliable "damage landed"
         // signal on top of the number/particle grammar.
-        if matches!(event, CombatEvent::Hit { .. } | CombatEvent::Crit { .. }) {
+        if matches!(
+            event,
+            CombatEvent::Hit { .. }
+                | CombatEvent::Crit { .. }
+                | CombatEvent::Cast { guarded: false, .. }
+        ) {
             commands
                 .entity(struck)
                 .insert((HitStop::new(), ImpactFlash::new()));
@@ -699,7 +708,12 @@ fn spawn_combat_fx(
                 // flash or camera shake. Reuse the existing particle grammar.
                 spawn_particles(&mut commands, at, BLOCK_PARTICLE_COUNT, CREAM);
             }
-            CombatEvent::Hit { dmg } => {
+            CombatEvent::Hit { dmg }
+            | CombatEvent::Cast {
+                dmg,
+                guarded: false,
+                ..
+            } => {
                 spawn_damage_text(
                     &mut commands,
                     at,
@@ -725,7 +739,10 @@ fn spawn_combat_fx(
                 spawn_particles(&mut commands, at, CRIT_PARTICLE_COUNT, CRIT_GOLD);
                 shake.trigger(shake_amplitude(dmg), camera_rest);
             }
-            CombatEvent::Blocked { dmg } => {
+            CombatEvent::Blocked { dmg }
+            | CombatEvent::Cast {
+                dmg, guarded: true, ..
+            } => {
                 spawn_damage_text(
                     &mut commands,
                     at,
@@ -797,6 +814,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, CorePlugin, ArenaPlugin));
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes {
                 putere: 4,
@@ -1268,6 +1286,84 @@ mod tests {
             BLOCK_PARTICLE_COUNT,
             "a block bursts a few (but visibly fewer-than-hit) chips — its own shape cue"
         );
+    }
+
+    #[test]
+    fn fire_consumer_fx_uses_actual_recipient_one_damage_number_and_silent_rejections() {
+        use crate::spells::{CastRejection, SpellId};
+        for actor in [CombatSide::Player, CombatSide::Enemy] {
+            for guarded in [false, true] {
+                let mut app = test_app();
+                let target = actor.opponent();
+                let expected_x = if target == CombatSide::Player {
+                    app.world_mut()
+                        .query_filtered::<&Transform, With<PlayerFighter>>()
+                        .single(app.world())
+                        .unwrap()
+                        .translation
+                        .x
+                } else {
+                    app.world_mut()
+                        .query_filtered::<&Transform, With<EnemyFighter>>()
+                        .single(app.world())
+                        .unwrap()
+                        .translation
+                        .x
+                };
+                send_event(
+                    &mut app,
+                    actor,
+                    CombatAction::Cast(SpellId::DescantecDeFoc),
+                    CombatEvent::Cast {
+                        spell: SpellId::DescantecDeFoc,
+                        source: actor,
+                        target,
+                        mana_paid: 5,
+                        dmg: 13,
+                        guarded,
+                    },
+                );
+                let numbers = damage_texts(&mut app);
+                assert_eq!(numbers.len(), 1);
+                assert_eq!(
+                    numbers[0].0,
+                    if guarded {
+                        format!("{BLOCKED_PREFIX} 13")
+                    } else {
+                        "13".into()
+                    }
+                );
+                assert_eq!(
+                    count::<HitParticle>(&mut app),
+                    if guarded {
+                        BLOCK_PARTICLE_COUNT
+                    } else {
+                        HIT_PARTICLE_COUNT
+                    }
+                );
+                assert!(
+                    app.world_mut()
+                        .query_filtered::<&Transform, With<DamageText>>()
+                        .iter(app.world())
+                        .all(|at| at.translation.x == expected_x)
+                );
+            }
+        }
+        for event in [
+            CombatEvent::OutOfMana {
+                spell: SpellId::DescantecDeFoc,
+                reason: CastRejection::InsufficientMana,
+            },
+            CombatEvent::ManaRecovered { amount: 10 },
+        ] {
+            let mut app = test_app();
+            send_event(&mut app, CombatSide::Player, CombatAction::Rest, event);
+            assert!(damage_texts(&mut app).is_empty());
+            assert_eq!(count::<HitParticle>(&mut app), 0);
+            assert_eq!(count::<HitStop>(&mut app), 0);
+            assert_eq!(count::<ImpactFlash>(&mut app), 0);
+            assert!(!app.world().resource::<ScreenShake>().is_active());
+        }
     }
 
     #[test]

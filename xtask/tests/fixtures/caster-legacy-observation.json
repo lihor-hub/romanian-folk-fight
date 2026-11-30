@@ -1,0 +1,406 @@
+{
+  "a11y": {
+    "focus_marker_visible": true,
+    "focused_entity": "581v1",
+    "focused_label": null,
+    "focused_rect": {
+      "height": 44,
+      "width": 152,
+      "x": 147,
+      "y": 466
+    },
+    "min_target_size": 44,
+    "targets": [
+      {
+        "height": 48,
+        "width": 48,
+        "x": 616,
+        "y": 12
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 374
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 420
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 466
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 580
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 214
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 260
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 306
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 716
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 534
+      },
+      {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 648
+      }
+    ]
+  },
+  "palette": {
+    "button_count": 10,
+    "effects": {
+      "layout": {
+        "fighters": [
+          {
+            "height": 213.33337,
+            "width": 213.33334,
+            "x": 493.33334,
+            "y": 417.3667
+          },
+          {
+            "height": 213.33337,
+            "width": 213.33337,
+            "x": 680,
+            "y": 417.3667
+          }
+        ],
+        "logs": [
+          {
+            "height": 48,
+            "width": 300,
+            "x": 862,
+            "y": 154
+          }
+        ],
+        "mobile": false,
+        "palette": {
+          "height": 546,
+          "width": 152,
+          "x": 147,
+          "y": 214
+        },
+        "panels": [
+          {
+            "rect": {
+              "height": 134,
+              "width": 220,
+              "x": 942,
+              "y": 12
+            },
+            "side": "Enemy"
+          },
+          {
+            "rect": {
+              "height": 154,
+              "width": 220,
+              "x": 119,
+              "y": 12
+            },
+            "side": "Player"
+          }
+        ],
+        "stage": {
+          "height": 800,
+          "width": 1066.6667,
+          "x": 106.666626,
+          "y": 0
+        },
+        "window": {
+          "height": 800,
+          "width": 1280,
+          "x": 0,
+          "y": 0
+        }
+      },
+      "needs_details": false,
+      "next_roll": 83,
+      "owner_checkpoint": "EffectCheckpoint { sequence: 3, instances: [EffectState { id: InstanceId(1), effect: EffectId(\"guard\"), source: Player, target: Player, remaining: Actions(1), application_order: 1, renewed_at: 1 }, EffectState { id: InstanceId(2), effect: EffectId(\"review-fight-debuff\"), source: Enemy, target: Player, remaining: Actions(3), application_order: 2, renewed_at: 2 }, EffectState { id: InstanceId(3), effect: EffectId(\"review-fight-buff\"), source: Enemy, target: Enemy, remaining: Actions(3), application_order: 3, renewed_at: 3 }] }",
+      "phone_strip": {
+        "height": 0,
+        "width": 0,
+        "x": 107,
+        "y": 0
+      },
+      "presentation_busy": false,
+      "rng_word_pos": "1",
+      "rows": [
+        {
+          "action_like": false,
+          "fully_visible": true,
+          "instance": 1,
+          "rect": {
+            "height": 18,
+            "width": 172,
+            "x": 143,
+            "y": 104
+          },
+          "side": "Player"
+        },
+        {
+          "action_like": false,
+          "fully_visible": true,
+          "instance": 2,
+          "rect": {
+            "height": 18,
+            "width": 172,
+            "x": 143,
+            "y": 124
+          },
+          "side": "Player"
+        },
+        {
+          "action_like": false,
+          "fully_visible": true,
+          "instance": 3,
+          "rect": {
+            "height": 18,
+            "width": 172,
+            "x": 966,
+            "y": 104
+          },
+          "side": "Enemy"
+        }
+      ],
+      "strip_ready": true,
+      "texts": [
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 2,
+          "instance": 1,
+          "kind": "shape",
+          "rect": {
+            "height": 16,
+            "width": 9,
+            "x": 148,
+            "y": 105
+          },
+          "side": "Player",
+          "text": "[]"
+        },
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 19,
+          "instance": 1,
+          "kind": "label-duration",
+          "rect": {
+            "height": 16,
+            "width": 150,
+            "x": 165,
+            "y": 104
+          },
+          "side": "Player",
+          "text": "Apărare · 1 acțiune"
+        },
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 1,
+          "instance": 2,
+          "kind": "shape",
+          "rect": {
+            "height": 16,
+            "width": 5,
+            "x": 150,
+            "y": 125
+          },
+          "side": "Player",
+          "text": "-"
+        },
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 22,
+          "instance": 2,
+          "kind": "label-duration",
+          "rect": {
+            "height": 16,
+            "width": 150,
+            "x": 165,
+            "y": 124
+          },
+          "side": "Player",
+          "text": "Imobilizat · 3 acțiuni"
+        },
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 1,
+          "instance": 3,
+          "kind": "shape",
+          "rect": {
+            "height": 16,
+            "width": 7,
+            "x": 972,
+            "y": 105
+          },
+          "side": "Enemy",
+          "text": "+"
+        },
+        {
+          "alpha": 1,
+          "font_px": 13,
+          "fully_visible": true,
+          "glyph_count": 17,
+          "instance": 3,
+          "kind": "label-duration",
+          "rect": {
+            "height": 16,
+            "width": 150,
+            "x": 988,
+            "y": 104
+          },
+          "side": "Enemy",
+          "text": "Avânt · 3 acțiuni"
+        }
+      ],
+      "turn": "CombatTurn { side: Player, over: false }"
+    },
+    "fits": true,
+    "focus": {
+      "focus_marker_visible": true,
+      "focused_id": "step-back",
+      "focused_is_category": false,
+      "focused_is_disabled": true,
+      "focused_reason_text": "Efect: mișcare blocată."
+    },
+    "phone": null
+  },
+  "save": {
+    "appearance": {
+      "accent": "crimson",
+      "build": "powerful",
+      "hair": "short",
+      "skin_tone": "warm"
+    },
+    "attrs": {
+      "agilitate": 3,
+      "aparare": 4,
+      "atac": 4,
+      "carisma": 2,
+      "magie": 0,
+      "noroc": 2,
+      "putere": 4,
+      "vitalitate": 4
+    },
+    "campaign_seed": 0,
+    "current_mana": 0,
+    "definition": {
+      "appearance": {
+        "accent": "crimson",
+        "build": "powerful",
+        "hair": "short",
+        "skin_tone": "warm"
+      },
+      "culture": {
+        "tags": [
+          "romanian"
+        ]
+      },
+      "parts": {
+        "accessories": [],
+        "body": "human.body.voinic.v1",
+        "face": "human.face.voinic.v1",
+        "facial_hair": null,
+        "feet": "human.feet.opinci.v1",
+        "hair": "human.hair.voinic_scurt.v1",
+        "legs": "human.legs.cioareci_voinicesti.v1",
+        "torso": "human.torso.camasa_voiniceasca.v1",
+        "waist": null
+      },
+      "seed": null,
+      "skeleton": "human",
+      "version": 1
+    },
+    "equipped": [
+      "BataCiobaneasca",
+      "ScutDeLemn"
+    ],
+    "known_spells": [],
+    "ladder_progress": 0,
+    "lap": 1,
+    "level": 1,
+    "lifetime_earnings": 0,
+    "name": "Voinicul",
+    "owned_items": [
+      "BataCiobaneasca",
+      "ScutDeLemn"
+    ],
+    "resume_destination": "town",
+    "seeded_opponent": {
+      "definition": {
+        "appearance": {
+          "accent": "crimson",
+          "build": "balanced",
+          "hair": "braided",
+          "skin_tone": "warm"
+        },
+        "culture": {
+          "tags": [
+            "romanian"
+          ]
+        },
+        "parts": {
+          "accessories": [],
+          "body": "human.body.zvelt.v1",
+          "face": "human.face.haiduc.v1",
+          "facial_hair": null,
+          "feet": "human.feet.opinci.v1",
+          "hair": "human.hair.plete.v1",
+          "legs": "human.legs.itari.v1",
+          "torso": "human.torso.ie_altita.v1",
+          "waist": null
+        },
+        "seed": 11286431239923016000,
+        "skeleton": "human",
+        "version": 1
+      },
+      "encounter_id": "ladder.hot_de_codru.v1",
+      "seed": 11286431239923016000
+    },
+    "unspent_points": 0,
+    "version": 6,
+    "wallet": 50,
+    "xp": 0
+  },
+  "screen": "Fight"
+}

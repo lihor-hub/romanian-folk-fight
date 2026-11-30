@@ -473,6 +473,28 @@ pub fn spawn_cutout_rig_with_accent(
     );
 }
 
+/// Native layout measurement of the same production rig, including equipped
+/// sprites and the actual accent. No alternate geometry or rendered style.
+#[cfg(test)]
+pub(crate) fn spawn_equipped_accent_rig_for_layout_probe(
+    commands: &mut Commands,
+    root: Entity,
+    template: CutoutRigTemplate,
+    asset_server: &AssetServer,
+    equipment: &Equipment,
+    accent: Color,
+) {
+    spawn_cutout_rig_impl(
+        commands,
+        root,
+        template,
+        Some(asset_server),
+        true,
+        Some(equipment),
+        Some(accent),
+    );
+}
+
 /// Shared creation/shop/combat entry point for a resolved modular human.
 /// Existing cutout spawning remains available for non-human and legacy
 /// templates until those definitions are migrated in later phases.

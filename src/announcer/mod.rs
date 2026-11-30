@@ -36,7 +36,7 @@ struct AnnouncerBanner;
 
 /// The visibility-toggled panel holding the current line.
 #[derive(Component)]
-struct BannerPanel;
+pub(crate) struct BannerPanel;
 
 /// The banner's text node.
 #[derive(Component)]
@@ -101,7 +101,11 @@ impl AnnouncerState {
         let pool = lines::pool(key);
         let index = if matches!(
             key,
-            LineKey::Shoved | LineKey::Taunted | LineKey::TauntBackfired
+            LineKey::Shoved
+                | LineKey::Taunted
+                | LineKey::TauntBackfired
+                | LineKey::Cast
+                | LineKey::ManaRecovered
         ) {
             // Shoved keeps its existing cycle; the two appended taunt pools
             // must not add a combat sample. All13 historical random pools
@@ -118,8 +122,11 @@ impl AnnouncerState {
 /// The pool and number carried by one [`CombatEvent`]. The match is
 /// exhaustive on purpose: adding a combat event variant without choosing its
 /// announcement pool fails the build here.
-pub fn event_key(event: CombatEvent) -> (LineKey, i32) {
-    match event {
+pub fn event_key(event: CombatEvent) -> Option<(LineKey, i32)> {
+    Some(match event {
+        CombatEvent::OutOfMana { .. } => return None,
+        CombatEvent::Cast { dmg, .. } => (LineKey::Cast, dmg),
+        CombatEvent::ManaRecovered { amount } => (LineKey::ManaRecovered, amount),
         CombatEvent::Missed => (LineKey::Missed, 0),
         CombatEvent::OutOfReach => (LineKey::OutOfReach, 0),
         CombatEvent::Hit { dmg } => (LineKey::Hit, dmg),
@@ -133,7 +140,7 @@ pub fn event_key(event: CombatEvent) -> (LineKey, i32) {
         CombatEvent::Rested { amount } => (LineKey::Rested, amount),
         CombatEvent::OutOfStamina => (LineKey::OutOfStamina, 0),
         CombatEvent::Defeated => (LineKey::Defeated, 0),
-    }
+    })
 }
 
 /// Substitutes every placeholder a line may carry (see [`lines`] for the
@@ -220,6 +227,34 @@ fn spawn_banner(mut commands: Commands, ui_font: Res<UiFont>) {
             )],
         )],
     ));
+}
+
+/// Native measurement only: run the exact production factory and show method,
+/// with an actual pool entry/formatter. No cloned styles, clock or RNG setter.
+#[cfg(test)]
+pub(crate) fn stage_banner_for_layout_probe(
+    world: &mut World,
+    key: LineKey,
+    index: usize,
+    actor: &str,
+    opponent: &str,
+    value: i32,
+) -> (Entity, Entity) {
+    use bevy::ecs::system::RunSystemOnce;
+    world.run_system_once(spawn_banner).unwrap();
+    let line = fill_placeholders(lines::pool(key)[index], actor, opponent, value);
+    world
+        .run_system_once(move |mut widgets: BannerWidgets| widgets.show(&line))
+        .unwrap();
+    let panel = world
+        .query_filtered::<Entity, With<BannerPanel>>()
+        .single(world)
+        .unwrap();
+    let text = world
+        .query_filtered::<Entity, With<BannerText>>()
+        .single(world)
+        .unwrap();
+    (panel, text)
 }
 
 /// Drops the announcer state on leaving the fight; the banner entities are
@@ -368,7 +403,9 @@ fn show_announcements(
             CombatSide::Player => (player_name, enemy_name),
             CombatSide::Enemy => (enemy_name, player_name),
         };
-        let (key, value) = event_key(event);
+        let Some((key, value)) = event_key(event) else {
+            continue;
+        };
         line = Some(state.compose(key, actor_name, opponent_name, value, &mut rng.0));
     }
     if let Some(line) = line {
@@ -404,6 +441,7 @@ fn expire_banner(
 
 #[cfg(test)]
 mod tests {
+    mod fire_spell;
     mod taunt;
     use super::*;
     use crate::arena::ArenaPlugin;
@@ -491,7 +529,7 @@ mod tests {
 
     #[test]
     fn out_of_reach_explains_distance_and_fills_fighter_names() {
-        let (key, value) = event_key(CombatEvent::OutOfReach);
+        let (key, value) = event_key(CombatEvent::OutOfReach).unwrap();
         assert_ne!(
             key,
             LineKey::Missed,
@@ -520,7 +558,8 @@ mod tests {
         let (key, value) = event_key(CombatEvent::Moved {
             from: far_positions(),
             to: near_positions(),
-        });
+        })
+        .unwrap();
         assert_ne!(key, LineKey::Guarded, "movement must not announce a guard");
         assert_eq!(value, 0);
         for template in lines::pool(key) {
@@ -569,7 +608,7 @@ mod tests {
             (CombatEvent::Defeated, LineKey::Defeated, 0),
         ];
         for (event, key, value) in cases {
-            assert_eq!(event_key(event), (key, value), "{event:?}");
+            assert_eq!(event_key(event), Some((key, value)), "{event:?}");
         }
     }
 
@@ -832,7 +871,11 @@ mod tests {
         for key in LineKey::ALL.into_iter().filter(|key| {
             !matches!(
                 key,
-                LineKey::Shoved | LineKey::Taunted | LineKey::TauntBackfired
+                LineKey::Shoved
+                    | LineKey::Taunted
+                    | LineKey::TauntBackfired
+                    | LineKey::Cast
+                    | LineKey::ManaRecovered
             )
         }) {
             let mut last = None;
@@ -919,6 +962,7 @@ mod tests {
         app.add_plugins((ArenaPlugin, CombatPlugin, AnnouncerPlugin));
         app.init_resource::<ButtonInput<KeyCode>>();
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes,
             appearance: crate::character::PlayerAppearance::default(),

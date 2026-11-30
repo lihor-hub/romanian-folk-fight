@@ -86,6 +86,8 @@ use crate::theme::GOLD;
 const FOCUS_RING_WIDTH: f32 = 3.0;
 /// Gap between a focusable control's own border and the ring, in logical px.
 const FOCUS_RING_OFFSET: f32 = 2.0;
+/// Space a bounded read-only region reserves for the unchanged gold outline.
+pub(crate) const FOCUS_RING_OUTSET: f32 = FOCUS_RING_WIDTH + FOCUS_RING_OFFSET;
 
 /// Marks an entity as one stop in a focus region's tab order. See this
 /// module's registration API doc for the full contract (`TabIndex`,
@@ -361,16 +363,23 @@ fn activate_focused_control(
 fn scroll_focused_into_view(
     focus: Res<InputFocus>,
     parents: Query<&ChildOf>,
-    nodes: Query<(&ComputedNode, &UiGlobalTransform), With<Focusable>>,
+    nodes: Query<(&ComputedNode, &UiGlobalTransform, Has<super::ScrollTarget>), With<Focusable>>,
     mut scrollables: Query<(&mut ScrollPosition, &ComputedNode, &UiGlobalTransform)>,
 ) {
     if !focus.is_changed() {
         return;
     }
     let Some(focused) = focus.get() else { return };
-    let Ok((node, transform)) = nodes.get(focused) else {
+    let Ok((node, transform, owns_viewport)) = nodes.get(focused) else {
         return;
     };
+    // ScrollTarget marks an already fully visible read-only region owning an
+    // explicit child viewport, NOT descendant content needing ancestor reveal.
+    // Its own scroll input must not translate inert containing layout nodes.
+    // Every existing unassociated target retains the exact legacy path below.
+    if owns_viewport {
+        return;
+    }
     let target = logical_node_rect(transform, node);
 
     let mut current = focused;

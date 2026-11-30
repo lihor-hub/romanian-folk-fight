@@ -586,7 +586,8 @@ fn animate_combat_events(
             | CombatEvent::OutOfReach
             | CombatEvent::Hit { .. }
             | CombatEvent::Crit { .. }
-            | CombatEvent::Blocked { .. } => {
+            | CombatEvent::Blocked { .. }
+            | CombatEvent::Cast { .. } => {
                 if let Ok((entity, mut clip, mut anim, mut sprite, mut pose)) = attacker {
                     set_clip(
                         FighterClip::Attack,
@@ -595,7 +596,9 @@ fn animate_combat_events(
                         sprite.as_deref_mut(),
                     );
                     set_cutout_pose(&mut commands, entity, CutoutPose::Attack, &mut pose);
-                    commands.entity(entity).insert(AttackLunge::for_side(actor));
+                    if !matches!(event, CombatEvent::Cast { .. }) {
+                        commands.entity(entity).insert(AttackLunge::for_side(actor));
+                    }
                 }
                 if matches!(event, CombatEvent::Missed | CombatEvent::OutOfReach)
                     && let Ok((entity, _, _, _, mut pose)) = defender
@@ -612,7 +615,9 @@ fn animate_combat_events(
                         sprite.as_deref_mut(),
                     );
                     let pose_kind = match event {
-                        CombatEvent::Blocked { .. } => CutoutPose::Block,
+                        CombatEvent::Blocked { .. } | CombatEvent::Cast { guarded: true, .. } => {
+                            CutoutPose::Block
+                        }
                         _ => CutoutPose::HitReaction,
                     };
                     set_cutout_pose(&mut commands, entity, pose_kind, &mut pose);
@@ -677,7 +682,10 @@ fn animate_combat_events(
                     set_cutout_pose(&mut commands, entity, CutoutPose::Attack, &mut pose);
                 }
             }
-            CombatEvent::Rested { .. } | CombatEvent::OutOfStamina => {}
+            CombatEvent::Rested { .. }
+            | CombatEvent::OutOfStamina
+            | CombatEvent::ManaRecovered { .. }
+            | CombatEvent::OutOfMana { .. } => {}
             CombatEvent::Moved { from, to } => {
                 // The event's snapshots are combat truth (the resolver has
                 // already moved the authoritative positions); the tweens
@@ -1343,6 +1351,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, StatesPlugin, CorePlugin, ArenaPlugin));
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes::default(),
             appearance: crate::character::PlayerAppearance::default(),
@@ -2076,6 +2085,104 @@ mod tests {
             (positions.player_x, positions.enemy_x),
             "both transforms settle exactly on the authoritative positions"
         );
+    }
+
+    #[test]
+    fn fire_consumer_animation_attacks_and_hurts_without_lunge_or_displacement_and_rejection_is_inert()
+     {
+        use crate::spells::{CastRejection, SpellId};
+        for actor in [CombatSide::Player, CombatSide::Enemy] {
+            for guarded in [false, true] {
+                let mut app = test_app();
+                let before = (player_transform_x(&mut app), enemy_transform_x(&mut app));
+                write_event_with_action(
+                    &mut app,
+                    actor,
+                    crate::combat::CombatAction::Cast(SpellId::DescantecDeFoc),
+                    CombatEvent::Cast {
+                        spell: SpellId::DescantecDeFoc,
+                        source: actor,
+                        target: actor.opponent(),
+                        mana_paid: 5,
+                        dmg: 13,
+                        guarded,
+                    },
+                );
+                assert_eq!(
+                    (
+                        side_state::<PlayerFighter>(&mut app).0,
+                        side_state::<EnemyFighter>(&mut app).0
+                    ),
+                    if actor == CombatSide::Player {
+                        (FighterClip::Attack, FighterClip::Hurt)
+                    } else {
+                        (FighterClip::Hurt, FighterClip::Attack)
+                    }
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&AttackLunge>()
+                        .iter(app.world())
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    app.world_mut()
+                        .query::<&FootworkStep>()
+                        .iter(app.world())
+                        .count(),
+                    0
+                );
+                assert_eq!(
+                    (player_transform_x(&mut app), enemy_transform_x(&mut app)),
+                    before
+                );
+            }
+        }
+        for event in [
+            CombatEvent::OutOfMana {
+                spell: SpellId::DescantecDeFoc,
+                reason: CastRejection::InsufficientMana,
+            },
+            CombatEvent::ManaRecovered { amount: 10 },
+        ] {
+            let mut app = test_app();
+            let before = (
+                side_state::<PlayerFighter>(&mut app).0,
+                side_state::<EnemyFighter>(&mut app).0,
+                player_transform_x(&mut app),
+                enemy_transform_x(&mut app),
+            );
+            write_event_with_action(
+                &mut app,
+                CombatSide::Player,
+                crate::combat::CombatAction::Rest,
+                event,
+            );
+            assert_eq!(
+                (
+                    side_state::<PlayerFighter>(&mut app).0,
+                    side_state::<EnemyFighter>(&mut app).0,
+                    player_transform_x(&mut app),
+                    enemy_transform_x(&mut app)
+                ),
+                before
+            );
+            assert_eq!(
+                app.world_mut()
+                    .query::<&AttackLunge>()
+                    .iter(app.world())
+                    .count(),
+                0
+            );
+            assert_eq!(
+                app.world_mut()
+                    .query::<&FootworkStep>()
+                    .iter(app.world())
+                    .count(),
+                0
+            );
+        }
     }
 
     #[test]

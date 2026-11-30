@@ -420,6 +420,22 @@ impl Plugin for CorePlugin {
     }
 }
 
+/// Native CPU resize fixture reuses the actual production metadata pipeline.
+/// No camera is spawned or patched; its sole UI camera has no WorldCamera tag.
+#[cfg(test)]
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LayoutProbeResize;
+#[cfg(test)]
+pub(crate) fn register_layout_probe_resize(app: &mut App) {
+    app.add_systems(
+        Update,
+        (track_viewport_size, letterbox_camera)
+            .chain()
+            .in_set(LayoutProbeResize)
+            .before(crate::ui_widgets::ScrollInputSet),
+    );
+}
+
 /// Seeds [`ViewportInfo`] from the actual window size at startup — the
 /// resource's `Default` only holds the design resolution, and no
 /// [`WindowResized`] event fires until the window is later resized.

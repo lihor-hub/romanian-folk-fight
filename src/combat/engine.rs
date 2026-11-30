@@ -87,6 +87,8 @@ pub enum CombatAction {
     Imbrancire,
     /// Any-position charisma action; penalty lasts one completed owner action.
     Batjocura,
+    /// A catalog-backed spell, independent of distance and melee resources.
+    Cast(crate::spells::SpellId),
 }
 
 impl CombatAction {
@@ -105,6 +107,7 @@ impl CombatAction {
                 ActionRestriction::Movement
             }
             Self::Batjocura => ActionRestriction::Taunts,
+            Self::Cast(_) => ActionRestriction::Spells,
             Self::Block | Self::Rest => return None,
         };
         effects
@@ -124,7 +127,9 @@ impl CombatAction {
             Self::Block => BLOCK_COST,
             Self::Imbrancire => SHOVE_COST,
             Self::Batjocura => TAUNT_COST,
-            Self::Rest | Self::StepForward | Self::StepBack | Self::LeapForward => 0,
+            Self::Rest | Self::StepForward | Self::StepBack | Self::LeapForward | Self::Cast(_) => {
+                0
+            }
         }
     }
 }
@@ -177,6 +182,10 @@ pub enum ActionError {
     Effect(EffectError),
     ShoveUnavailable(ShoveRejection),
     TauntUnavailable(TauntRejection),
+    CastUnavailable {
+        spell: crate::spells::SpellId,
+        reason: crate::spells::CastRejection,
+    },
 }
 
 impl From<EffectError> for ActionError {
@@ -205,6 +214,11 @@ pub struct FighterState {
     pub hp: i32,
     /// Current stamina; never driven below 0.
     pub stamina: i32,
+    pub mana: i32,
+    /// Base-derived capacity; effective magic never resizes the pool.
+    pub max_mana: i32,
+    pub base_magie: u32,
+    pub known_spells: crate::spells::KnownSpells,
     /// The fighter's attributes, source of every derived stat.
     pub attributes: Attributes,
     /// Flat damage added to every strike's base damage — the equipped
@@ -223,9 +237,32 @@ impl FighterState {
         Self {
             hp: stats::max_hp(&attributes),
             stamina: stats::max_stamina(&attributes),
+            mana: stats::max_mana(&attributes),
+            max_mana: stats::max_mana(&attributes),
+            base_magie: attributes.magie,
+            known_spells: crate::spells::KnownSpells::default(),
             attributes,
             damage_bonus: 0,
             armor: 0,
+        }
+    }
+
+    pub fn cast_context(
+        &self,
+        effective_magic: u32,
+        live: bool,
+        restricted: bool,
+    ) -> crate::spells::CastContext {
+        crate::spells::CastContext {
+            live,
+            base_magic: self.base_magie,
+            effective_magic,
+            mana: crate::spells::Mana {
+                current: self.mana,
+                max: self.max_mana,
+            },
+            known: self.known_spells,
+            restricted,
         }
     }
 
@@ -268,6 +305,21 @@ pub enum CombatEvent {
     Guarded,
     /// The actor rested and recovered `amount` stamina.
     Rested { amount: i32 },
+    /// Positive actual recovery only; does not change legacy Rested literals.
+    ManaRecovered { amount: i32 },
+    Cast {
+        spell: crate::spells::SpellId,
+        source: CombatSide,
+        target: CombatSide,
+        mana_paid: i32,
+        dmg: i32,
+        guarded: bool,
+    },
+    /// Structured rejection ONLY; consumers must not narrate or present it.
+    OutOfMana {
+        spell: crate::spells::SpellId,
+        reason: crate::spells::CastRejection,
+    },
     /// The actor moved. Carries full before/after position snapshots (a
     /// wall pair-slide can shift the standing opponent too), so consumers
     /// never need a second positional store to animate or describe the
@@ -366,6 +418,32 @@ pub fn resolve_action_positioned(
     rng: &mut impl Rng,
 ) -> Result<ActionResolution, ActionError> {
     let DuelContext { positions, effects } = context;
+    if let CombatAction::Cast(spell) = action {
+        let effective_magic = effects
+            .effective_stats(
+                actor_side,
+                EffectiveStats {
+                    attributes: actor.attributes,
+                    damage_bonus: actor.damage_bonus,
+                    armor: actor.armor,
+                },
+            )
+            .attributes
+            .magie;
+        crate::spells::validate_cast(
+            spell,
+            actor.cast_context(
+                effective_magic,
+                actor.hp > 0
+                    && target.hp > 0
+                    && super::position::ARENA_BOUNDS.contains(positions.player_x)
+                    && super::position::ARENA_BOUNDS.contains(positions.enemy_x)
+                    && positions.enemy_x - positions.player_x >= super::position::MIN_SEPARATION,
+                effects.is_restricted(actor_side, ActionRestriction::Spells),
+            ),
+        )
+        .map_err(|reason| ActionError::CastUnavailable { spell, reason })?;
+    }
     if let Some(restriction) = action.effect_restriction(effects, actor_side) {
         return Err(EffectError::ActionRestricted(restriction).into());
     }
@@ -430,8 +508,10 @@ pub fn resolve_action_positioned(
     let combat = resolution.combat;
     actor.hp = projected_actor.hp;
     actor.stamina = projected_actor.stamina;
+    actor.mana = projected_actor.mana;
     target.hp = projected_target.hp;
     target.stamina = projected_target.stamina;
+    target.mana = projected_target.mana;
     if action == CombatAction::Imbrancire {
         lifecycle.extend(effects.cancel_guard(actor_side.opponent()));
     }
@@ -464,6 +544,27 @@ fn resolve_projected_action(
     };
     let mut lifecycle = Vec::new();
     let combat = match action {
+        CombatAction::Cast(spell) => {
+            // Shared read-only preflight completed before the owner boundary.
+            // One accepted cast owns exactly one debit and HP write; consumers
+            // receive no duplicate Hit/Crit event.
+            let definition = spell.definition();
+            let dmg = definition.damage(actor.attributes.magie, target.armor, conditions.guarding);
+            actor.mana -= definition.mana_cost;
+            target.hp = target.hp.saturating_sub(dmg).max(0);
+            let mut events = vec![CombatEvent::Cast {
+                spell,
+                source: actor_side,
+                target: actor_side.opponent(),
+                mana_paid: definition.mana_cost,
+                dmg,
+                guarded: conditions.guarding,
+            }];
+            if target.hp == 0 {
+                events.push(CombatEvent::Defeated);
+            }
+            events
+        }
         CombatAction::Batjocura => {
             let chance_percent = taunt_percent(&actor.attributes);
             let rolled = rng.random_range(0..100);
@@ -547,7 +648,17 @@ fn resolve_projected_action(
         CombatAction::Rest => {
             let amount = REST_RESTORE.min(actor.max_stamina() - actor.stamina);
             actor.stamina += amount;
-            vec![CombatEvent::Rested { amount }]
+            let mut events = vec![CombatEvent::Rested { amount }];
+            let mut mana = crate::spells::Mana {
+                current: actor.mana,
+                max: actor.max_mana,
+            };
+            let recovered = mana.recover(crate::spells::MANA_REST_RESTORE);
+            actor.mana = mana.current;
+            if recovered > 0 {
+                events.push(CombatEvent::ManaRecovered { amount: recovered });
+            }
+            events
         }
         CombatAction::StepForward => {
             let distance = step_distance(actor.attributes.agilitate);
@@ -658,6 +769,7 @@ pub(super) fn roll(rng: &mut impl Rng, percent: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod fire_spell;
     mod shove;
     mod taunt;
     use super::*;
@@ -2024,6 +2136,7 @@ mod tests {
                                 ActionRestriction::Movement => &[ActionRestriction::Movement],
                                 ActionRestriction::Strikes => &[ActionRestriction::Strikes],
                                 ActionRestriction::Taunts => &[ActionRestriction::Taunts],
+                                ActionRestriction::Spells => &[ActionRestriction::Spells],
                             },
                             ..GUARD
                         };
@@ -2046,6 +2159,7 @@ mod tests {
                                     matches!(action, QuickStrike | NormalStrike | HeavyStrike)
                                 }
                                 ActionRestriction::Taunts => matches!(action, Batjocura),
+                                ActionRestriction::Spells => matches!(action, Cast(_)),
                             };
                         let result = resolve_action_positioned(
                             &mut actor,

@@ -300,6 +300,7 @@ impl Plugin for SettingsPlugin {
                     // scoped to the overlay being open (each screen runs its
                     // own instance for its own scrollables, per #31).
                     crate::ui_widgets::scroll_with_wheel_and_touch
+                        .in_set(crate::ui_widgets::ScrollInputSet)
                         .run_if(resource_exists::<SettingsOpen>),
                     despawn_overlay.run_if(resource_removed::<SettingsOpen>),
                     persist_on_change,
@@ -890,6 +891,7 @@ mod tests {
             app.add_plugins(SettingsPlugin);
         }
         app.insert_resource(crate::creation::PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: crate::character::Attributes::default(),
             appearance: crate::character::PlayerAppearance::default(),

@@ -2,7 +2,7 @@
 use super::*;
 use crate::ui_widgets::focus::{FocusNavigationSet, InputFocus};
 
-fn enter(app: &mut App) {
+pub(super) fn enter(app: &mut App) {
     use bevy::input::{
         ButtonState,
         keyboard::{Key, KeyboardInput},
@@ -20,7 +20,7 @@ fn enter(app: &mut App) {
     }
     settle(app);
 }
-fn ink_rects(app: &App, text: Entity) -> Vec<Rect> {
+pub(super) fn ink_rects(app: &App, text: Entity) -> Vec<Rect> {
     let node = app.world().get::<ComputedNode>(text).unwrap();
     let at = logical_node_rect(app.world().get::<UiGlobalTransform>(text).unwrap(), node);
     let scale = node.inverse_scale_factor();
@@ -37,7 +37,7 @@ fn ink_rects(app: &App, text: Entity) -> Vec<Rect> {
         })
         .collect()
 }
-fn assert_text_ink_inside(app: &App, text: Entity, outer: Rect) {
+pub(super) fn assert_text_ink_inside(app: &App, text: Entity, outer: Rect) {
     let node = app.world().get::<ComputedNode>(text).unwrap();
     let at = logical_node_rect(app.world().get::<UiGlobalTransform>(text).unwrap(), node);
     let layout = app.world().get::<bevy::text::TextLayoutInfo>(text).unwrap();
@@ -64,7 +64,7 @@ fn assert_text_ink_inside(app: &App, text: Entity, outer: Rect) {
         }
     }
 }
-fn text_descendants(app: &App, root: Entity) -> Vec<Entity> {
+pub(super) fn text_descendants(app: &App, root: Entity) -> Vec<Entity> {
     let mut result = Vec::new();
     if app.world().get::<Text>(root).is_some() {
         result.push(root);
@@ -210,7 +210,15 @@ fn taunt_phone_all_five_categories_have_readable_actual_glyphs_and_real_keyboard
             }
         }
         tab(&mut app); // real pause target
-        for expected in crate::combat::actions::CATEGORY_ORDER {
+        // The complete vocabulary now includes Spells; this protected
+        // untrained actor must still have exactly the original five targets.
+        for expected in [
+            ActionCategory::Strikes,
+            ActionCategory::Defense,
+            ActionCategory::Movement,
+            ActionCategory::Utility,
+            ActionCategory::Special,
+        ] {
             tab(&mut app);
             let focused = app.world().resource::<InputFocus>().get().unwrap();
             assert_eq!(
