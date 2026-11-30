@@ -4,6 +4,249 @@ fn assert_membership(value: &Value, phone: bool) -> Result<(), String> {
     super::assert_membership(value, phone, 390., 844.)
 }
 
+// Exact decoded actual row16/20 live pair; ONLY this unit's depleted-control
+// envelope is synthetic. It is not a captured disabled rejection or clock run.
+fn depleted_actual_pair() -> (Value, Value) {
+    let pair: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/caster-real-live-ambient.json"
+    ))
+    .unwrap();
+    let mut baseline = pair["after"].clone();
+    baseline["save"]["current_mana"] = json!(0);
+    baseline["palette"]["focus"]["focused_is_disabled"] = json!(true);
+    baseline["palette"]["focus"]["focused_reason_text"] = json!("Mana insuficientă (nevoie5).");
+    let mut live_before = baseline.clone();
+    live_before["motion"] = pair["before"]["motion"].clone();
+    (live_before, baseline)
+}
+#[test]
+fn caster_review_depleted_capture_brackets_actual_live_ambient_pair_instead_of_weakening_core() {
+    let (live_before, stable) = depleted_actual_pair();
+    for key in ["owner", "word", "next", "turn", "busy"] {
+        assert_eq!(core(&live_before)[key], core(&stable)[key]);
+    }
+    assert_ne!(
+        core(&live_before),
+        core(&stable),
+        "actual live parallax pair demonstrates old full-core mismatch; not missing final-endpoint cause proof"
+    );
+    let mut paused = false;
+    let mut events = Vec::new();
+    let mut trace = Vec::new();
+    let result = prove_depleted_capture(&mut trace, false, 1280., 800., |step, trace| {
+        events.push(format!("{step:?}"));
+        match step {
+            DepletedCaptureStep::Clock(value) => {
+                paused = value;
+                trace.push(json!({"phase":"UNIT-clock-ack-specimen-not-browser","paused":value}));
+                Ok(Value::Null)
+            }
+            DepletedCaptureStep::Before => Ok(if paused {
+                stable.clone()
+            } else {
+                live_before.clone()
+            }),
+            DepletedCaptureStep::Sample(_) | DepletedCaptureStep::PostPng => Ok(stable.clone()),
+            DepletedCaptureStep::Enter => Ok(Value::Null),
+        }
+    });
+    assert!(
+        result.is_ok(),
+        "old UNPAUSED pair must RED; fix control bracket, never remove ambient fields: {result:?}"
+    );
+    assert_eq!(events[0], "Clock(true)");
+    assert_eq!(events[1], "Before");
+    assert_eq!(events[2], "Enter");
+    assert_eq!(events.iter().filter(|s| s.starts_with("Sample")).count(), 8);
+    assert_eq!(events[11], "PostPng");
+    assert_eq!(events.last().unwrap(), "Clock(false)");
+    assert!(!paused);
+    assert!(trace.iter().any(|r| r["phase"] == "depleted-post-PNG"));
+}
+#[test]
+fn caster_review_depleted_capture_all_drift_is_fatal_recorded_before_gate_with_false_cleanup() {
+    let (_, baseline) = depleted_actual_pair();
+    for pointer in [
+        "/palette/effects/owner_checkpoint",
+        "/palette/effects/rng_word_pos",
+        "/palette/effects/next_roll",
+        "/palette/effects/turn",
+        "/palette/effects/presentation_busy",
+        "/motion/player_x",
+        "/motion/player_staged_x",
+        "/motion/enemy_x",
+        "/motion/enemy_staged_x",
+        "/motion/camera_x",
+        "/motion/camera_y",
+        "/motion/parallax/0/base_x",
+        "/motion/parallax/0/x",
+        "/motion/generated_opponent/seed",
+    ] {
+        let mut bad = baseline.clone();
+        let field = bad.pointer_mut(pointer).unwrap();
+        *field = match field {
+            Value::Bool(b) => json!(!*b),
+            Value::Number(n) => json!(n.as_f64().unwrap() + 12345.),
+            _ => json!("CHANGED"),
+        };
+        let mut samples = 0;
+        let mut events = Vec::new();
+        let mut trace = Vec::new();
+        let result = prove_depleted_capture(&mut trace, false, 1280., 800., |step, trace| {
+            events.push(format!("{step:?}"));
+            match step {
+                DepletedCaptureStep::Before => Ok(baseline.clone()),
+                DepletedCaptureStep::Sample(_) => {
+                    samples += 1;
+                    trace.push(json!({"phase":"UNIT-raw-before-decode-specimen","raw_json_before_decode":bad.to_string()}));
+                    Ok(if samples == 1 {
+                        bad.clone()
+                    } else {
+                        baseline.clone()
+                    })
+                }
+                DepletedCaptureStep::PostPng => {
+                    panic!("must abort at FIRST invalid sample, never later healed sample/PNG")
+                }
+                _ => Ok(Value::Null),
+            }
+        });
+        assert!(
+            result.is_err(),
+            "must retain ALL core/motion fields: {pointer}"
+        );
+        assert_eq!(samples, 1);
+        assert_eq!(events.last().unwrap(), "Clock(false)");
+        let row = trace
+            .iter()
+            .find(|r| r["phase"] == "depleted-held-1")
+            .expect("invalid FIRST sample retained BEFORE validation");
+        assert_eq!(row["observation"], bad);
+        assert!(!row["field_differences"].as_array().unwrap().is_empty());
+        assert!(
+            trace.iter().any(|r| r["phase"] == "depleted-capture-fatal"
+                && r["failed_phase"] == "depleted-held-1")
+        );
+    }
+    for pointer in ["/motion/player_x", "/motion/parallax/0/x"] {
+        let mut invalid = baseline.clone();
+        *invalid.pointer_mut(pointer).unwrap() = Value::Null;
+        let mut trace = Vec::new();
+        let mut entered = false;
+        let mut cleanup = false;
+        assert!(
+            prove_depleted_capture(&mut trace, false, 1280., 800., |step, _| {
+                match step {
+                    DepletedCaptureStep::Before => Ok(invalid.clone()),
+                    DepletedCaptureStep::Enter => {
+                        entered = true;
+                        Ok(Value::Null)
+                    }
+                    DepletedCaptureStep::Clock(false) => {
+                        cleanup = true;
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+            .is_err()
+        );
+        assert!(
+            !entered && cleanup,
+            "nonfinite/missing baseline fatal before input, false cleanup required"
+        );
+    }
+}
+
+#[test]
+fn caster_review_depleted_after_ack_baseline_and_false_cleanup_fail_closed() {
+    let (_, baseline) = depleted_actual_pair();
+    for (pointer, value) in [
+        ("/palette/effects/presentation_busy", json!(true)),
+        ("/palette/effects/turn", json!(ENEMY)),
+        ("/palette/focus/focused_is_disabled", json!(false)),
+        (
+            "/palette/focus/focused_reason_text",
+            json!("Așteaptă acțiunea precedentă"),
+        ),
+        ("/palette/focus/focused_id", json!("quick-strike")),
+        ("/save/current_mana", json!(3)),
+    ] {
+        let mut bad = baseline.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        let mut trace = Vec::new();
+        let mut entered = false;
+        let mut events = Vec::new();
+        let result = prove_depleted_capture(&mut trace, false, 1280., 800., |step, _| {
+            events.push(format!("{step:?}"));
+            match step {
+                DepletedCaptureStep::Before => Ok(bad.clone()),
+                DepletedCaptureStep::Enter => {
+                    entered = true;
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            }
+        });
+        assert!(
+            result.is_err() && !entered,
+            "bad AFTER-ACK baseline must fail BEFORE input:{pointer}"
+        );
+        assert_eq!(events[0], "Clock(true)");
+        assert_eq!(events.last().unwrap(), "Clock(false)");
+        assert!(
+            trace
+                .iter()
+                .any(|r| r["phase"] == "depleted-before-validation" && r["observation"] == bad)
+        );
+    }
+    let mut post_bad = baseline.clone();
+    post_bad["motion"]["camera_x"] = json!(99);
+    let mut post_trace = Vec::new();
+    let mut post_events = Vec::new();
+    let post_result = prove_depleted_capture(&mut post_trace, false, 1280., 800., |step, _| {
+        post_events.push(format!("{step:?}"));
+        match step {
+            DepletedCaptureStep::Before | DepletedCaptureStep::Sample(_) => Ok(baseline.clone()),
+            DepletedCaptureStep::PostPng => Ok(post_bad.clone()),
+            _ => Ok(Value::Null),
+        }
+    });
+    assert!(post_result.is_err());
+    assert_eq!(post_events.last().unwrap(), "Clock(false)");
+    assert_eq!(
+        post_events
+            .iter()
+            .filter(|s| s.starts_with("Sample"))
+            .count(),
+        8
+    );
+    assert!(
+        post_trace
+            .iter()
+            .any(|r| r["phase"] == "depleted-post-PNG" && r["observation"] == post_bad)
+    );
+    assert!(
+        post_trace
+            .iter()
+            .any(|r| r["failed_phase"] == "depleted-post-PNG")
+    );
+    let mut trace = Vec::new();
+    let result = prove_depleted_capture(&mut trace, false, 1280., 800., |step, _| match step {
+        DepletedCaptureStep::Before
+        | DepletedCaptureStep::Sample(_)
+        | DepletedCaptureStep::PostPng => Ok(baseline.clone()),
+        DepletedCaptureStep::Clock(false) => Err("UNIT false ack failed".into()),
+        _ => Ok(Value::Null),
+    });
+    assert!(result.is_err());
+    assert!(
+        trace
+            .iter()
+            .any(|r| r["failed_phase"] == "depleted-clock-false-cleanup")
+    );
+}
+
 #[test]
 fn caster_review_actual_dom_node_schema_is_fail_closed_before_unsupported() {
     let lock = include_str!("../../../../Cargo.lock");

@@ -1,0 +1,605 @@
+{
+  "before": {
+    "a11y": {
+      "focus_marker_visible": false,
+      "focused_entity": null,
+      "focused_label": null,
+      "focused_rect": null,
+      "min_target_size": 44,
+      "targets": [
+        {
+          "height": 48,
+          "width": 48,
+          "x": 616,
+          "y": 12
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 378
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 424
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 218
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 264
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 310
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 470
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 538
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 584
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 652
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 720
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 788
+        }
+      ]
+    },
+    "motion": {
+      "camera_x": 0,
+      "camera_y": 0,
+      "enemy_staged_x": 110,
+      "enemy_x": 110,
+      "generated_opponent": {
+        "encounter_id": "ladder.hot_de_codru.v1",
+        "resolved_part_ids": [
+          "human.body.zvelt.v1",
+          "human.face.haiduc.v1",
+          "human.hair.plete.v1",
+          "human.torso.ie_altita.v1",
+          "human.legs.itari.v1",
+          "human.feet.opinci.v1"
+        ],
+        "seed": 11286431239923016000
+      },
+      "parallax": [
+        {
+          "base_x": 0,
+          "x": -1.8970803
+        },
+        {
+          "base_x": 0,
+          "x": -5.4202294
+        }
+      ],
+      "player_staged_x": -30,
+      "player_x": -30
+    },
+    "palette": {
+      "button_count": 11,
+      "effects": {
+        "layout": {
+          "fighters": [
+            {
+              "height": 213.33337,
+              "width": 213.33334,
+              "x": 493.33334,
+              "y": 417.3667
+            },
+            {
+              "height": 213.33337,
+              "width": 213.33337,
+              "x": 680,
+              "y": 417.3667
+            }
+          ],
+          "logs": [
+            {
+              "height": 48,
+              "width": 300,
+              "x": 862,
+              "y": 120
+            }
+          ],
+          "mobile": false,
+          "palette": {
+            "height": 614,
+            "width": 152,
+            "x": 147,
+            "y": 218
+          },
+          "panels": [
+            {
+              "rect": {
+                "height": 112,
+                "width": 220,
+                "x": 942,
+                "y": 12
+              },
+              "side": "Enemy"
+            },
+            {
+              "rect": {
+                "height": 158,
+                "width": 220,
+                "x": 119,
+                "y": 12
+              },
+              "side": "Player"
+            }
+          ],
+          "stage": {
+            "height": 800,
+            "width": 1066.6667,
+            "x": 106.666626,
+            "y": 0
+          },
+          "window": {
+            "height": 800,
+            "width": 1280,
+            "x": 0,
+            "y": 0
+          }
+        },
+        "needs_details": false,
+        "next_roll": 46,
+        "owner_checkpoint": "EffectCheckpoint { sequence: 0, instances: [] }",
+        "phone_strip": null,
+        "presentation_busy": false,
+        "rng_word_pos": "1",
+        "rows": [],
+        "strip_ready": false,
+        "texts": [],
+        "turn": "CombatTurn { side: Player, over: false }"
+      },
+      "fits": false,
+      "focus": null,
+      "phone": null
+    },
+    "save": {
+      "appearance": {
+        "accent": "storm",
+        "build": "balanced",
+        "hair": "braided",
+        "skin_tone": "deep"
+      },
+      "attrs": {
+        "agilitate": 2,
+        "aparare": 2,
+        "atac": 2,
+        "carisma": 3,
+        "magie": 5,
+        "noroc": 3,
+        "putere": 2,
+        "vitalitate": 4
+      },
+      "campaign_seed": 0,
+      "current_mana": 50,
+      "definition": {
+        "appearance": {
+          "accent": "storm",
+          "build": "balanced",
+          "hair": "braided",
+          "skin_tone": "deep"
+        },
+        "culture": {
+          "tags": [
+            "romanian"
+          ]
+        },
+        "parts": {
+          "accessories": [],
+          "body": "human.body.ucenic_solomonar.v1",
+          "face": "human.face.ucenic_solomonar.v1",
+          "facial_hair": null,
+          "feet": "human.feet.opinci.v1",
+          "hair": "human.hair.ucenic_ciuf.v1",
+          "legs": "human.legs.cioareci_de_ucenic.v1",
+          "torso": "human.torso.suman_de_ucenic.v1",
+          "waist": null
+        },
+        "seed": null,
+        "skeleton": "human",
+        "version": 1
+      },
+      "equipped": [
+        "BataCiobaneasca",
+        "IeDescantata",
+        "CaciulaDeOaie"
+      ],
+      "known_spells": [
+        "descantec-de-foc"
+      ],
+      "ladder_progress": 0,
+      "lap": 1,
+      "level": 1,
+      "lifetime_earnings": 0,
+      "name": "Ucenicul Solomonar",
+      "owned_items": [
+        "BataCiobaneasca",
+        "CaciulaDeOaie",
+        "IeDescantata"
+      ],
+      "resume_destination": "town",
+      "seeded_opponent": {
+        "definition": {
+          "appearance": {
+            "accent": "crimson",
+            "build": "balanced",
+            "hair": "braided",
+            "skin_tone": "warm"
+          },
+          "culture": {
+            "tags": [
+              "romanian"
+            ]
+          },
+          "parts": {
+            "accessories": [],
+            "body": "human.body.zvelt.v1",
+            "face": "human.face.haiduc.v1",
+            "facial_hair": null,
+            "feet": "human.feet.opinci.v1",
+            "hair": "human.hair.plete.v1",
+            "legs": "human.legs.itari.v1",
+            "torso": "human.torso.ie_altita.v1",
+            "waist": null
+          },
+          "seed": 11286431239923016000,
+          "skeleton": "human",
+          "version": 1
+        },
+        "encounter_id": "ladder.hot_de_codru.v1",
+        "seed": 11286431239923016000
+      },
+      "unspent_points": 0,
+      "version": 6,
+      "wallet": 50,
+      "xp": 0
+    },
+    "screen": "Fight"
+  },
+  "after": {
+    "a11y": {
+      "focus_marker_visible": true,
+      "focused_entity": "602v3",
+      "focused_label": null,
+      "focused_rect": {
+        "height": 44,
+        "width": 152,
+        "x": 147,
+        "y": 716
+      },
+      "min_target_size": 44,
+      "targets": [
+        {
+          "height": 48,
+          "width": 48,
+          "x": 616,
+          "y": 12
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 306
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 352
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 146
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 192
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 238
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 398
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 466
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 512
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 580
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 648
+        },
+        {
+          "height": 44,
+          "width": 152,
+          "x": 147,
+          "y": 716
+        }
+      ]
+    },
+    "motion": {
+      "camera_x": 0,
+      "camera_y": 0,
+      "enemy_staged_x": 110,
+      "enemy_x": 110,
+      "generated_opponent": {
+        "encounter_id": "ladder.hot_de_codru.v1",
+        "resolved_part_ids": [
+          "human.body.zvelt.v1",
+          "human.face.haiduc.v1",
+          "human.hair.plete.v1",
+          "human.torso.ie_altita.v1",
+          "human.legs.itari.v1",
+          "human.feet.opinci.v1"
+        ],
+        "seed": 11286431239923016000
+      },
+      "parallax": [
+        {
+          "base_x": 0,
+          "x": -7.304597
+        },
+        {
+          "base_x": 0,
+          "x": -20.870277
+        }
+      ],
+      "player_staged_x": -30,
+      "player_x": -30
+    },
+    "palette": {
+      "button_count": 11,
+      "effects": {
+        "layout": {
+          "fighters": [
+            {
+              "height": 213.33337,
+              "width": 213.33334,
+              "x": 493.33334,
+              "y": 417.3667
+            },
+            {
+              "height": 213.33337,
+              "width": 213.33337,
+              "x": 680,
+              "y": 417.3667
+            }
+          ],
+          "logs": [
+            {
+              "height": 48,
+              "width": 300,
+              "x": 862,
+              "y": 120
+            }
+          ],
+          "mobile": false,
+          "palette": {
+            "height": 614,
+            "width": 152,
+            "x": 147,
+            "y": 146
+          },
+          "panels": [
+            {
+              "rect": {
+                "height": 112,
+                "width": 220,
+                "x": 942,
+                "y": 12
+              },
+              "side": "Enemy"
+            },
+            {
+              "rect": {
+                "height": 158,
+                "width": 220,
+                "x": 119,
+                "y": 12
+              },
+              "side": "Player"
+            }
+          ],
+          "stage": {
+            "height": 800,
+            "width": 1066.6667,
+            "x": 106.666626,
+            "y": 0
+          },
+          "window": {
+            "height": 800,
+            "width": 1280,
+            "x": 0,
+            "y": 0
+          }
+        },
+        "needs_details": false,
+        "next_roll": 46,
+        "owner_checkpoint": "EffectCheckpoint { sequence: 0, instances: [] }",
+        "phone_strip": null,
+        "presentation_busy": false,
+        "rng_word_pos": "1",
+        "rows": [],
+        "strip_ready": false,
+        "texts": [],
+        "turn": "CombatTurn { side: Player, over: false }"
+      },
+      "fits": true,
+      "focus": {
+        "focus_marker_visible": true,
+        "focused_id": "cast-descantec-de-foc",
+        "focused_is_category": false,
+        "focused_is_disabled": false,
+        "focused_reason_text": "-5 mana"
+      },
+      "phone": null
+    },
+    "save": {
+      "appearance": {
+        "accent": "storm",
+        "build": "balanced",
+        "hair": "braided",
+        "skin_tone": "deep"
+      },
+      "attrs": {
+        "agilitate": 2,
+        "aparare": 2,
+        "atac": 2,
+        "carisma": 3,
+        "magie": 5,
+        "noroc": 3,
+        "putere": 2,
+        "vitalitate": 4
+      },
+      "campaign_seed": 0,
+      "current_mana": 50,
+      "definition": {
+        "appearance": {
+          "accent": "storm",
+          "build": "balanced",
+          "hair": "braided",
+          "skin_tone": "deep"
+        },
+        "culture": {
+          "tags": [
+            "romanian"
+          ]
+        },
+        "parts": {
+          "accessories": [],
+          "body": "human.body.ucenic_solomonar.v1",
+          "face": "human.face.ucenic_solomonar.v1",
+          "facial_hair": null,
+          "feet": "human.feet.opinci.v1",
+          "hair": "human.hair.ucenic_ciuf.v1",
+          "legs": "human.legs.cioareci_de_ucenic.v1",
+          "torso": "human.torso.suman_de_ucenic.v1",
+          "waist": null
+        },
+        "seed": null,
+        "skeleton": "human",
+        "version": 1
+      },
+      "equipped": [
+        "BataCiobaneasca",
+        "IeDescantata",
+        "CaciulaDeOaie"
+      ],
+      "known_spells": [
+        "descantec-de-foc"
+      ],
+      "ladder_progress": 0,
+      "lap": 1,
+      "level": 1,
+      "lifetime_earnings": 0,
+      "name": "Ucenicul Solomonar",
+      "owned_items": [
+        "BataCiobaneasca",
+        "CaciulaDeOaie",
+        "IeDescantata"
+      ],
+      "resume_destination": "town",
+      "seeded_opponent": {
+        "definition": {
+          "appearance": {
+            "accent": "crimson",
+            "build": "balanced",
+            "hair": "braided",
+            "skin_tone": "warm"
+          },
+          "culture": {
+            "tags": [
+              "romanian"
+            ]
+          },
+          "parts": {
+            "accessories": [],
+            "body": "human.body.zvelt.v1",
+            "face": "human.face.haiduc.v1",
+            "facial_hair": null,
+            "feet": "human.feet.opinci.v1",
+            "hair": "human.hair.plete.v1",
+            "legs": "human.legs.itari.v1",
+            "torso": "human.torso.ie_altita.v1",
+            "waist": null
+          },
+          "seed": 11286431239923016000,
+          "skeleton": "human",
+          "version": 1
+        },
+        "encounter_id": "ladder.hot_de_codru.v1",
+        "seed": 11286431239923016000
+      },
+      "unspent_points": 0,
+      "version": 6,
+      "wallet": 50,
+      "xp": 0
+    },
+    "screen": "Fight"
+  }
+}

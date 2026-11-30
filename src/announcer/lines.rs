@@ -89,11 +89,11 @@ impl LineKey {
 pub const fn pool(key: LineKey) -> &'static [&'static str] {
     match key {
         LineKey::Cast => &[
-            "{actor} rostește un descântec de foc: {dmg} daune pentru {opponent}!",
-            "Descântecul lui {actor} îl arde pe {opponent}: {dmg} daune!",
-            "Cu o vorbă de foc, {actor} provoacă {dmg} daune!",
-            "{opponent} simte descântecul lui {actor}: {dmg} daune!",
-            "Focul chemat de {actor} îl ajunge pe {opponent}: {dmg} daune!",
+            "Foc: {dmg} daune!",
+            "Foc vrăjit: {dmg}!",
+            "Foc de vrajă: {dmg}!",
+            "Foc arzător: {dmg}!",
+            "Foc chemat: {dmg}!",
         ],
         LineKey::ManaRecovered => &[
             "{actor} recuperează {amount} mana.",

@@ -609,23 +609,160 @@ fn journey(
             "depleted next-fight Cast must remain present and visibly mana-disabled: {disabled}"
         ));
     }
-    let before = core(&disabled);
-    checkpoint.press_key("Enter")?;
-    for _ in 0..8 {
-        checkpoint.wait_for_frame()?;
-        if core(&observe(checkpoint)?) != before {
-            return Err("disabled depleted Cast changed owner/turn/RNG/presentation".into());
-        }
-    }
-    png(
-        checkpoint,
-        viewport,
-        dir,
-        "caster-reloaded-next-fight-depleted.png",
+    prove_depleted_capture(
+        trace,
+        phone,
+        viewport.width as f64,
+        viewport.height as f64,
+        |step, trace| match step {
+            DepletedCaptureStep::Clock(paused) => {
+                clock(checkpoint, paused, trace)?;
+                Ok(Value::Null)
+            }
+            DepletedCaptureStep::Before => {
+                record_observation(checkpoint, trace, "depleted-before-raw-before-decode")
+            }
+            DepletedCaptureStep::Enter => {
+                checkpoint.press_key("Enter")?;
+                Ok(Value::Null)
+            }
+            DepletedCaptureStep::Sample(frame) => {
+                checkpoint.wait_for_frame()?;
+                record_observation(
+                    checkpoint,
+                    trace,
+                    &format!("depleted-sample-{frame}-raw-before-decode"),
+                )
+            }
+            DepletedCaptureStep::PostPng => {
+                png(
+                    checkpoint,
+                    viewport,
+                    dir,
+                    "caster-reloaded-next-fight-depleted.png",
+                )?;
+                record_observation(checkpoint, trace, "depleted-post-PNG-raw-before-decode")
+            }
+        },
     )?;
     let actual_a11y = capture_actual_a11y(checkpoint, dir, phone)?;
     trace.push(json!({"phase":"reloaded-next-fight-depleted-cast-inert","observation":observe(checkpoint)?,"actual_browser_a11y":actual_a11y}));
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DepletedCaptureStep {
+    Clock(bool),
+    Before,
+    Enter,
+    Sample(usize),
+    PostPng,
+}
+
+fn core_differences(before: &Value, after: &Value, path: &str, out: &mut Vec<Value>) {
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
+            for key in keys {
+                core_differences(
+                    a.get(key).unwrap_or(&Value::Null),
+                    b.get(key).unwrap_or(&Value::Null),
+                    &format!("{path}/{key}"),
+                    out,
+                );
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for index in 0..a.len().max(b.len()) {
+                core_differences(
+                    a.get(index).unwrap_or(&Value::Null),
+                    b.get(index).unwrap_or(&Value::Null),
+                    &format!("{path}/{index}"),
+                    out,
+                );
+            }
+        }
+        _ if before != after => out.push(json!({"field":path,"before":before,"after":after})),
+        _ => {}
+    }
+}
+fn depleted_baseline(value: &Value, phone: bool, width: f64, height: f64) -> Result<(), String> {
+    assert_membership(value, phone, width, height)?;
+    if !ready(value)
+        || value["save"]["current_mana"] != 0
+        || value["palette"]["focus"]["focused_is_disabled"] != true
+        || !value["palette"]["focus"]["focused_reason_text"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase().contains("man"))
+    {
+        return Err(format!(
+            "depleted capture requires stable READY mana0 and focused mana-disabled Cast, not busy-disable: {value}"
+        ));
+    }
+    unchanged_motion(value, value)
+}
+fn depleted_sample(
+    before: &Value,
+    after: &Value,
+    phase: &str,
+    trace: &mut Vec<Value>,
+) -> Result<(), String> {
+    let a = core(before);
+    let b = core(after);
+    let mut delta = Vec::new();
+    core_differences(&a, &b, "", &mut delta);
+    trace.push(json!({"phase":phase,"before_core":a,"after_core":b,"field_differences":delta,"observation":after}));
+    unchanged_motion(before, after)?;
+    if a != b {
+        return Err(format!(
+            "{phase}: disabled depleted Cast full core changed; field differences={delta:?}"
+        ));
+    }
+    Ok(())
+}
+fn prove_depleted_capture(
+    trace: &mut Vec<Value>,
+    phone: bool,
+    width: f64,
+    height: f64,
+    mut step: impl FnMut(DepletedCaptureStep, &mut Vec<Value>) -> Result<Value, String>,
+) -> Result<Value, String> {
+    // The full motion core is intentionally retained. This rejection capture
+    // uses the EXISTING pause control, not a waiver for live ambient drift.
+    let mut phase = "depleted-clock-pause".to_owned();
+    let result = (|| {
+        step(DepletedCaptureStep::Clock(true), trace)?;
+        phase = "depleted-before".into();
+        let before = step(DepletedCaptureStep::Before, trace)?;
+        trace.push(json!({"phase":"depleted-before-validation","observation":before}));
+        depleted_baseline(&before, phone, width, height)?;
+        phase = "depleted-real-Enter".into();
+        step(DepletedCaptureStep::Enter, trace)?;
+        for frame in 1..=8 {
+            phase = format!("depleted-held-{frame}");
+            let after = step(DepletedCaptureStep::Sample(frame), trace)?;
+            depleted_sample(&before, &after, &phase, trace)?;
+        }
+        phase = "depleted-post-PNG".into();
+        let after = step(DepletedCaptureStep::PostPng, trace)?;
+        depleted_sample(&before, &after, &phase, trace)?;
+        Ok(after)
+    })();
+    if let Err(error) = &result {
+        trace.push(json!({"phase":"depleted-capture-fatal","failed_phase":phase,"error":error}));
+    }
+    let cleanup = step(DepletedCaptureStep::Clock(false), trace);
+    if let Err(error) = &cleanup {
+        trace.push(json!({"phase":"depleted-capture-fatal","failed_phase":"depleted-clock-false-cleanup","error":error}));
+    }
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => Err(format!(
+            "{error}; existing false cleanup ALSO failed:{cleanup}"
+        )),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(after), Ok(_)) => Ok(after),
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]

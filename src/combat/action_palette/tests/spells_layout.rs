@@ -1,5 +1,7 @@
 //! #181: the real builders, bundled font, and ordinary keyboard navigation.
 //! These are CPU glyph proofs, not PNG acceptance or an alternate layout.
+#[path = "spells_cast_caption.rs"]
+mod cast_caption;
 #[path = "spells_pointer.rs"]
 mod pointer;
 #[path = "spells_scroll_geometry.rs"]
