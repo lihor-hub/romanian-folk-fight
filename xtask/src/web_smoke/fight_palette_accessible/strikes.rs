@@ -146,7 +146,7 @@ fn validate_geometry(facts: &Facts, phone: bool) -> Result<(), String> {
                 return Err("phone strike/category target clipped, small or overlapping".into());
             }
         }
-    } else if facts.button_count != 8
+    } else if facts.button_count != 9
         || !facts.fits
         || facts.phone.is_some()
         || !layout.stage.contains(&layout.palette)

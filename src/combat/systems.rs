@@ -186,6 +186,13 @@ impl Plugin for CombatPlugin {
                     .chain()
                     .run_if(in_state(GameState::Fight)),
             );
+        app.add_systems(
+            PostUpdate,
+            action_palette::desktop_fit::fit_desktop_banner
+                .after(bevy::ui::UiSystems::Layout)
+                .before(bevy::transform::TransformSystems::Propagate)
+                .run_if(in_state(GameState::Fight)),
+        );
         // The pre-HUD keyboard mapping stays as a debug convenience only;
         // release builds are mouse-driven through the HUD.
         #[cfg(debug_assertions)]
@@ -532,8 +539,11 @@ fn apply_action(
         Ok(resolution) => resolution,
         // A normal legality rejection is inert, including diagnostic/combat
         // logs. Other lifecycle failures retain the existing error handling.
-        Err(EffectError::ActionRestricted(_)) => return false,
-        Err(error) => {
+        Err(
+            engine::ActionError::Effect(EffectError::ActionRestricted(_))
+            | engine::ActionError::ShoveUnavailable(_),
+        ) => return false,
+        Err(engine::ActionError::Effect(error)) => {
             error!("combat effect application rejected: {error:?}");
             return false;
         }
@@ -563,6 +573,7 @@ fn apply_action(
 
 #[cfg(test)]
 mod tests {
+    mod shove;
     use super::*;
     use crate::arena::ArenaPlugin;
     use crate::arena::animation::FighterClip;

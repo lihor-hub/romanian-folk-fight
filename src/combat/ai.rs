@@ -12,7 +12,7 @@ use crate::character::stats;
 
 use super::engine::{
     CombatAction, FighterState, HEAVY_DAMAGE_MULTIPLIER, HEAVY_STRIKE_COST, NORMAL_STRIKE_COST,
-    QUICK_STRIKE_COST, roll,
+    QUICK_STRIKE_COST, roll, shove_rejection,
 };
 use super::position::{MIN_SEPARATION, in_melee_reach, step_distance};
 
@@ -34,6 +34,8 @@ impl Default for AiProfile {
 
 /// Percent chance to Rest (vs Block) in the exhausted-and-hurt branch.
 const EXHAUSTED_REST_PERCENT: i32 = 70;
+/// Low relative to Normal9, NOT unable to afford Quick7: only stamina8.
+const SHOVE_LOW_STAMINA_THRESHOLD: i32 = NORMAL_STRIKE_COST;
 /// Baseline weight of the quick strike in the weighted pick; it is always
 /// affordable once the forced-Rest branch has passed.
 const QUICK_STRIKE_WEIGHT: f32 = 1.0;
@@ -49,7 +51,9 @@ const BLOCK_WEIGHT_SCALE: f32 = 0.6;
 ///
 /// Priority ladder, first match wins:
 /// 1. Cannot afford any strike (stamina < quick cost): Rest.
-/// 2. Low stamina (< heavy cost) and hurt (hp < 30% of max): disengage —
+/// 2. Cornered, legal shove at stamina8 and outside existing kill range:
+///    Imbrancire, without drawing RNG. Restrictions use the caller's Rest fallback.
+/// 3. Low stamina (< heavy cost) and hurt (hp < 30% of max): disengage —
 ///    StepBack when its own agility-scaled step and the remaining retreat
 ///    space carry it out of the foe's melee reach (#160); Rest in safety
 ///    when already out of that reach; otherwise (cornered, or too little
@@ -89,6 +93,15 @@ pub fn choose_action_at_separation(
     // 1. Cannot pay for any strike: recover.
     if me.stamina < QUICK_STRIKE_COST {
         return CombatAction::Rest;
+    }
+    // Cornered low stamina is not “cannot afford Quick”: at8 Quick7 is
+    // affordable. Preserve the old kill ladder and all weights elsewhere.
+    if me.stamina < SHOVE_LOW_STAMINA_THRESHOLD
+        && retreat_space <= 0.0
+        && shove_rejection(separation, me.stamina).is_none()
+        && foe.hp > HEAVY_DAMAGE_MULTIPLIER * stats::base_damage(&me.attributes)
+    {
+        return CombatAction::Imbrancire;
     }
     // 2. Running dry while badly hurt: reason over the foe's reach and the
     //    room left behind (#160). Inside the foe's reach with enough of its
@@ -199,6 +212,105 @@ mod tests {
 
     fn profile(aggression: f32) -> AiProfile {
         AiProfile { aggression }
+    }
+
+    #[test]
+    fn cornered_fighter_chooses_shove_only_in_approved_low_stamina_region() {
+        for hp in [29, 100] {
+            for seed in [0, 17, 169] {
+                let mut me = fighter();
+                me.hp = hp;
+                me.stamina = 8;
+                let mut random = rng(seed);
+                let before = random.clone();
+                assert_eq!(
+                    choose_action_at_separation(
+                        &me,
+                        &fighter(),
+                        &profile(1.0),
+                        MIN_SEPARATION,
+                        0.0,
+                        &mut random
+                    ),
+                    CombatAction::Imbrancire
+                );
+                assert_eq!(random, before, "the shove branch must draw nothing");
+            }
+        }
+        for (stamina, separation, retreat, foe_hp) in [
+            (6, 140.0, 0.0, 100),
+            (7, 140.0, 0.0, 100),
+            (9, 140.0, 0.0, 100),
+            (55, 140.0, 0.0, 100),
+            (8, 140.001, 0.0, 100),
+            (8, 140.0, 0.01, 100),
+            (8, 140.0, 0.0, 12),
+        ] {
+            let mut me = fighter();
+            me.stamina = stamina;
+            let mut foe = fighter();
+            foe.hp = foe_hp;
+            let selected = choose_action_at_separation(
+                &me,
+                &foe,
+                &profile(0.5),
+                separation,
+                retreat,
+                &mut rng(169),
+            );
+            assert_ne!(
+                selected,
+                CombatAction::Imbrancire,
+                "{stamina}/{separation}/{retreat}/{foe_hp}"
+            );
+            if stamina < QUICK_STRIKE_COST {
+                assert_eq!(selected, CombatAction::Rest);
+            }
+            if foe_hp == 12 {
+                assert_eq!(
+                    selected,
+                    CombatAction::QuickStrike,
+                    "old kill ladder unchanged"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cornered_fighter_chooses_shove_only_for_actual_physical_corner() {
+        let mut me = fighter();
+        me.stamina = 8;
+        for positions in [
+            DuelPositions::starting(),
+            DuelPositions {
+                player_x: -150.0,
+                enemy_x: -10.0,
+            },
+            DuelPositions {
+                player_x: 190.0,
+                enemy_x: 330.0,
+            },
+            DuelPositions {
+                player_x: -30.0,
+                enemy_x: 330.0,
+            },
+        ] {
+            for side in [CombatSide::Player, CombatSide::Enemy] {
+                let selected = choose_action_at_separation(
+                    &me,
+                    &fighter(),
+                    &profile(0.5),
+                    positions.separation(),
+                    positions.retreat_space(side),
+                    &mut rng(169),
+                );
+                assert_eq!(
+                    selected == CombatAction::Imbrancire,
+                    positions.is_wall_pinned(side) && positions.in_melee_reach(),
+                    "actual geometry {positions:?}/{side:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -471,6 +583,9 @@ mod tests {
                     me.stamina < me.max_stamina(),
                     "sample {sample}: rested at full stamina"
                 ),
+                CombatAction::Imbrancire => assert!(
+                    super::super::engine::shove_rejection(MIN_SEPARATION, me.stamina).is_none()
+                ),
                 CombatAction::Block => {}
                 CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
                     panic!("sample {sample}: close-range policy chose movement")
@@ -534,9 +649,25 @@ mod tests {
             let mut effects = ActiveEffects::default();
             let mut positions = DuelPositions::starting();
             let (mut a, mut b) = (player, strigoi);
-            for _ in 0..500 {
-                let action = choose_action(&a, &b, &AiProfile::default(), &mut rng);
-                if resolve_action_positioned(
+            for round in 0..500 {
+                let word_before = rng.get_word_pos();
+                let action = choose_action_at_separation(
+                    &a,
+                    &b,
+                    &AiProfile::default(),
+                    positions.separation(),
+                    positions.retreat_space(CombatSide::Player),
+                    &mut rng,
+                );
+                if seed == 2 {
+                    println!(
+                        "GEOMETRY_SPACING_TRACE seed={seed} round={round} side=Player actual_gap={} actual_retreat={} positions={positions:?} actor={a:?} target={b:?} action={action:?} rng_before={word_before} rng_after_selection={}",
+                        positions.separation(),
+                        positions.retreat_space(CombatSide::Player),
+                        rng.get_word_pos()
+                    );
+                }
+                let resolution = resolve_action_positioned(
                     &mut a,
                     &mut b,
                     action,
@@ -547,14 +678,36 @@ mod tests {
                     CombatSide::Player,
                     &mut rng,
                 )
-                .unwrap()
-                .combat
-                .contains(&CombatEvent::Defeated)
-                {
+                .unwrap();
+                if seed == 2 {
+                    println!(
+                        "GEOMETRY_SPACING_RESOLVED side=Player round={round} resolution={resolution:?} positions={positions:?} player={a:?} enemy={b:?} owner={:?} rng_word={} next_roll={}",
+                        effects.checkpoint(),
+                        rng.get_word_pos(),
+                        rng.clone().random_range(0..100)
+                    );
+                }
+                if resolution.combat.contains(&CombatEvent::Defeated) {
                     break;
                 }
-                let action = choose_action(&b, &a, &AiProfile::default(), &mut rng);
-                if resolve_action_positioned(
+                let word_before = rng.get_word_pos();
+                let action = choose_action_at_separation(
+                    &b,
+                    &a,
+                    &AiProfile::default(),
+                    positions.separation(),
+                    positions.retreat_space(CombatSide::Enemy),
+                    &mut rng,
+                );
+                if seed == 2 {
+                    println!(
+                        "GEOMETRY_SPACING_TRACE seed={seed} round={round} side=Enemy actual_gap={} actual_retreat={} positions={positions:?} actor={b:?} target={a:?} action={action:?} rng_before={word_before} rng_after_selection={}",
+                        positions.separation(),
+                        positions.retreat_space(CombatSide::Enemy),
+                        rng.get_word_pos()
+                    );
+                }
+                let resolution = resolve_action_positioned(
                     &mut b,
                     &mut a,
                     action,
@@ -565,10 +718,16 @@ mod tests {
                     CombatSide::Enemy,
                     &mut rng,
                 )
-                .unwrap()
-                .combat
-                .contains(&CombatEvent::Defeated)
-                {
+                .unwrap();
+                if seed == 2 {
+                    println!(
+                        "GEOMETRY_SPACING_RESOLVED side=Enemy round={round} resolution={resolution:?} positions={positions:?} player={a:?} enemy={b:?} owner={:?} rng_word={} next_roll={}",
+                        effects.checkpoint(),
+                        rng.get_word_pos(),
+                        rng.clone().random_range(0..100)
+                    );
+                }
+                if resolution.combat.contains(&CombatEvent::Defeated) {
                     break;
                 }
             }
@@ -578,6 +737,7 @@ mod tests {
                 _ => panic!("seed {seed}: duel did not finish in 500 rounds"),
             }
         }
+        println!("GEOMETRY_DUEL_SUMMARY seeds=0..500 round_bound=500 wins={wins} losses={losses}");
         assert!(wins > 0, "the fight must remain winnable");
         assert!(losses > 0, "the fight must remain losable");
     }

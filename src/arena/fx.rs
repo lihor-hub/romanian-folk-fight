@@ -686,6 +686,11 @@ fn spawn_combat_fx(
             .map(|camera| camera.translation)
             .unwrap_or(Vec3::ZERO);
         match event {
+            CombatEvent::Shoved { .. } => {
+                // Neutral contact, not landed damage: no number, hit-stop,
+                // flash or camera shake. Reuse the existing particle grammar.
+                spawn_particles(&mut commands, at, BLOCK_PARTICLE_COUNT, CREAM);
+            }
             CombatEvent::Hit { dmg } => {
                 spawn_damage_text(
                     &mut commands,
@@ -1255,6 +1260,44 @@ mod tests {
             BLOCK_PARTICLE_COUNT,
             "a block bursts a few (but visibly fewer-than-hit) chips — its own shape cue"
         );
+    }
+
+    #[test]
+    fn shove_contact_is_neutral_without_damage_hitstop_flash_or_shake_even_at_zero() {
+        use crate::combat::position::DuelPositions;
+        for actor in [CombatSide::Player, CombatSide::Enemy] {
+            for distance in [0.0, 110.0] {
+                let mut app = test_app();
+                let from = *app.world().resource::<DuelPositions>();
+                let mut to = from;
+                match actor {
+                    CombatSide::Player => to.enemy_x += distance,
+                    CombatSide::Enemy => to.player_x -= distance,
+                }
+                send_event(
+                    &mut app,
+                    actor,
+                    CombatAction::Imbrancire,
+                    CombatEvent::Shoved {
+                        source: actor,
+                        target: actor.opponent(),
+                        from,
+                        to,
+                    },
+                );
+                assert!(damage_texts(&mut app).is_empty());
+                assert_eq!(count::<HitParticle>(&mut app), BLOCK_PARTICLE_COUNT);
+                assert_eq!(count::<HitStop>(&mut app), 0);
+                assert_eq!(count::<ImpactFlash>(&mut app), 0);
+                assert!(!app.world().resource::<ScreenShake>().is_active());
+                assert!(
+                    app.world_mut()
+                        .query_filtered::<&Sprite, With<HitParticle>>()
+                        .iter(app.world())
+                        .all(|sprite| sprite.color == CREAM)
+                );
+            }
+        }
     }
 
     #[test]

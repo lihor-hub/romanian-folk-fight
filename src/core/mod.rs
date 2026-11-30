@@ -12,7 +12,6 @@ use crate::theme::is_mobile_width;
 
 #[cfg(test)]
 pub(crate) use projection::screen_point_for_preview_world_point;
-#[cfg(feature = "review")]
 pub(crate) use projection::screen_point_for_world_point;
 pub(crate) use projection::{
     letterbox_zoom, logical_node_rect, preview_world_point_for_screen_point,

@@ -5,8 +5,9 @@
 //! fighter names and numbers, and shows it in a banner over the arena for
 //! [`BANNER_SECONDS`] before fading out.
 //!
-//! Selection draws from the shared [`CombatRng`] and never repeats the
-//! immediately previous line of the same pool ([`pick_index`]).
+//! Selection draws from shared [`CombatRng`] except Shoved, which cycles
+//! deterministically so shove consumes no combat draw. Both paths avoid
+//! repeating the immediately previous line of the same pool.
 
 pub mod lines;
 
@@ -87,7 +88,7 @@ impl Default for AnnouncerState {
 }
 
 impl AnnouncerState {
-    /// Draws the next line of `key` (never the previous one) and fills its
+    /// Selects the next line of `key` (never the previous one) and fills its
     /// placeholders.
     fn compose(
         &mut self,
@@ -98,7 +99,13 @@ impl AnnouncerState {
         rng: &mut impl Rng,
     ) -> String {
         let pool = lines::pool(key);
-        let index = pick_index(pool.len(), self.last[key.index()], rng);
+        let index = if key == LineKey::Shoved {
+            // Shove's no-combat-RNG contract includes narration. Reuse the
+            // existing last index; every other pool keeps its old draw path.
+            self.last[key.index()].map_or(0, |previous| (previous + 1) % pool.len())
+        } else {
+            pick_index(pool.len(), self.last[key.index()], rng)
+        };
         self.last[key.index()] = Some(index);
         fill_placeholders(pool[index], actor, opponent, value)
     }
@@ -116,6 +123,7 @@ pub fn event_key(event: CombatEvent) -> (LineKey, i32) {
         CombatEvent::Blocked { dmg } => (LineKey::Blocked, dmg),
         CombatEvent::Guarded => (LineKey::Guarded, 0),
         CombatEvent::Moved { .. } => (LineKey::Moved, 0),
+        CombatEvent::Shoved { .. } => (LineKey::Shoved, 0),
         CombatEvent::Rested { amount } => (LineKey::Rested, amount),
         CombatEvent::OutOfStamina => (LineKey::OutOfStamina, 0),
         CombatEvent::Defeated => (LineKey::Defeated, 0),
@@ -536,12 +544,300 @@ mod tests {
                 LineKey::Moved,
                 0,
             ),
+            (
+                CombatEvent::Shoved {
+                    source: CombatSide::Player,
+                    target: CombatSide::Enemy,
+                    from: near_positions(),
+                    to: crate::combat::position::DuelPositions {
+                        enemy_x: 220.0,
+                        ..near_positions()
+                    },
+                },
+                LineKey::Shoved,
+                0,
+            ),
             (CombatEvent::OutOfReach, LineKey::OutOfReach, 0),
             (CombatEvent::OutOfStamina, LineKey::OutOfStamina, 0),
             (CombatEvent::Defeated, LineKey::Defeated, 0),
         ];
         for (event, key, value) in cases {
             assert_eq!(event_key(event), (key, value), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn shove_announcer_cycles_without_consuming_combat_rng() {
+        let mut state = AnnouncerState::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(169);
+        let before = rng.clone();
+        let mut previous = None;
+        for _ in 0..100 {
+            let line = state.compose(LineKey::Shoved, "Făt-Frumos", "Strigoi", 0, &mut rng);
+            assert_ne!(previous.as_ref(), Some(&line));
+            assert_eq!(
+                rng, before,
+                "shove narration must not draw shared combat RNG"
+            );
+            previous = Some(line);
+        }
+    }
+
+    #[test]
+    fn shove_announcer_actual_player_action_preserves_shared_combat_rng() {
+        use crate::character::{Health, Stamina};
+        use crate::combat::effect_adapters::fixtures::FIGHT_BUFF;
+        use crate::combat::{
+            effects::{Duration as EffectDuration, GUARD, LifecycleEvent, RemovalReason},
+            systems::{CombatEffects, CombatPresentation, EffectLifecycleEvent},
+        };
+        fn pools<M: Component>(app: &mut App) -> (i32, i32, i32, i32) {
+            let (health, stamina) = app
+                .world_mut()
+                .query_filtered::<(&Health, &Stamina), With<M>>()
+                .single(app.world())
+                .unwrap();
+            (health.current, health.max, stamina.current, stamina.max)
+        }
+        // test_app has already completed ordinary fight-entry/intro selection.
+        let mut app = test_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        {
+            let mut owner = app.world_mut().resource_mut::<CombatEffects>();
+            owner
+                .0
+                .apply(GUARD, CombatSide::Player, CombatSide::Player)
+                .unwrap();
+            owner
+                .0
+                .apply(GUARD, CombatSide::Enemy, CombatSide::Enemy)
+                .unwrap();
+            owner
+                .0
+                .apply(FIGHT_BUFF, CombatSide::Enemy, CombatSide::Enemy)
+                .unwrap();
+        }
+        let before = app.world().resource::<CombatRng>().0.clone();
+        let before_word = before.get_word_pos();
+        let next_before: i32 = before.clone().random_range(1..=100);
+        let player_before = pools::<PlayerFighter>(&mut app);
+        let enemy_before = pools::<EnemyFighter>(&mut app);
+        let positions_before = *app.world().resource::<crate::combat::DuelPositions>();
+        let owner_before = app.world().resource::<CombatEffects>().0.checkpoint();
+        // Independent observers prove emission once, not inspection of every
+        // production reader's internal cursor. Snapshot after normal intro.
+        let mut log_cursor = app
+            .world()
+            .resource::<Messages<CombatLogEvent>>()
+            .get_cursor_current();
+        let mut effect_cursor = app
+            .world()
+            .resource::<Messages<EffectLifecycleEvent>>()
+            .get_cursor_current();
+        assert!(
+            before_word > 0,
+            "snapshot is after normal intro RNG, not a reseed"
+        );
+        app.world_mut()
+            .write_message(crate::combat::systems::PlayerActionEvent(
+                crate::combat::CombatAction::Imbrancire,
+            ));
+        app.update();
+        let lifecycle = app.world().resource::<Messages<EffectLifecycleEvent>>();
+        assert!(lifecycle.iter_current_update_messages().any(|e|matches!(&e.0,LifecycleEvent::Removed { effect,reason:RemovalReason::Cancelled } if effect.target==CombatSide::Enemy && effect.definition.id==GUARD.id)));
+        assert!(lifecycle.iter_current_update_messages().any(|e|matches!(&e.0,LifecycleEvent::Removed { effect,reason:RemovalReason::Expired } if effect.target==CombatSide::Player && effect.definition.id==GUARD.id)));
+        let emitted: Vec<_> = log_cursor
+            .read(app.world().resource::<Messages<CombatLogEvent>>())
+            .copied()
+            .collect();
+        assert_eq!(emitted.len(), 1, "exactly one combat event emitted");
+        assert_eq!(emitted[0].actor, CombatSide::Player);
+        assert_eq!(emitted[0].action, crate::combat::CombatAction::Imbrancire);
+        assert_eq!(
+            emitted[0].event,
+            CombatEvent::Shoved {
+                source: CombatSide::Player,
+                target: CombatSide::Enemy,
+                from: positions_before,
+                to: crate::combat::DuelPositions {
+                    enemy_x: positions_before.enemy_x + 110.0,
+                    ..positions_before
+                },
+            }
+        );
+        let removals: Vec<_> = effect_cursor
+            .read(app.world().resource::<Messages<EffectLifecycleEvent>>())
+            .map(|event| event.0.clone())
+            .collect();
+        assert_eq!(
+            removals.len(),
+            2,
+            "exactly target cancellation and actor expiry"
+        );
+        assert!(removals.iter().any(|event|matches!(event,LifecycleEvent::Removed { effect,reason:RemovalReason::Cancelled } if effect.target==CombatSide::Enemy && effect.definition.id==GUARD.id)));
+        assert!(removals.iter().any(|event|matches!(event,LifecycleEvent::Removed { effect,reason:RemovalReason::Expired } if effect.target==CombatSide::Player && effect.definition.id==GUARD.id)));
+        // Existing Update scheduling may run the announcer before combat in
+        // the emission frame. Assert the typed pool's exact expected text in
+        // EACH following held frame, not a possibly still-visible intro.
+        // Do not reorder production systems (other pools' draw order stays).
+        let expected_enemy_name = app
+            .world_mut()
+            .query_filtered::<&FighterName, With<EnemyFighter>>()
+            .single(app.world())
+            .unwrap()
+            .0
+            .clone();
+        let first_text = fill_placeholders(
+            lines::pool(LineKey::Shoved)[0],
+            "Făt-Frumos",
+            &expected_enemy_name,
+            0,
+        );
+        let first_owner = app.world().resource::<CombatEffects>().0.checkpoint();
+        let mut held_player = player_before;
+        held_player.2 -= 8;
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(
+                log_cursor
+                    .read(app.world().resource::<Messages<CombatLogEvent>>())
+                    .count(),
+                0
+            );
+            assert_eq!(
+                effect_cursor
+                    .read(app.world().resource::<Messages<EffectLifecycleEvent>>())
+                    .count(),
+                0
+            );
+            // Actual announcer state/text proves that consumer read once;
+            // retained backing messages must not cause repeated composition.
+            assert_eq!(
+                app.world().resource::<AnnouncerState>().last[LineKey::Shoved.index()],
+                Some(0)
+            );
+            assert_eq!(banner_text(&mut app), first_text);
+            assert_eq!(app.world().resource::<CombatRng>().0, before);
+            assert_eq!(pools::<PlayerFighter>(&mut app), held_player);
+            assert_eq!(pools::<EnemyFighter>(&mut app), enemy_before);
+            assert_eq!(
+                app.world().resource::<CombatEffects>().0.checkpoint(),
+                first_owner
+            );
+            assert_eq!(
+                app.world().resource::<crate::combat::CombatTurn>().side,
+                CombatSide::Enemy
+            );
+            assert!(app.world().resource::<CombatPresentation>().is_busy());
+        }
+        let after = app.world().resource::<CombatRng>().0.clone();
+        let next_after: i32 = after.clone().random_range(1..=100);
+        println!(
+            "SHOVE_FULL_ANNOUNCER_RNG before_word={before_word} after_word={} before_next={next_before} after_next={next_after}",
+            after.get_word_pos()
+        );
+        assert_eq!(
+            after, before,
+            "full CombatPlugin+AnnouncerPlugin path must preserve RNG after all consumers/held frames"
+        );
+        assert_eq!(next_before, next_after);
+        let mut player_expected = player_before;
+        player_expected.2 -= 8;
+        assert_eq!(pools::<PlayerFighter>(&mut app), player_expected);
+        assert_eq!(pools::<EnemyFighter>(&mut app), enemy_before);
+        assert_eq!(
+            *app.world().resource::<crate::combat::DuelPositions>(),
+            crate::combat::DuelPositions {
+                enemy_x: positions_before.enemy_x + 110.0,
+                ..positions_before
+            }
+        );
+        assert_eq!(
+            app.world().resource::<crate::combat::CombatTurn>().side,
+            CombatSide::Enemy
+        );
+        assert!(app.world().resource::<CombatPresentation>().is_busy());
+        let owner = &app.world().resource::<CombatEffects>().0;
+        assert!(!owner.contains(CombatSide::Player, GUARD.id));
+        assert!(!owner.contains(CombatSide::Enemy, GUARD.id));
+        assert_eq!(
+            owner
+                .on(CombatSide::Enemy)
+                .find(|e| e.definition.id == FIGHT_BUFF.id)
+                .unwrap()
+                .remaining,
+            EffectDuration::Actions(3)
+        );
+        assert_eq!(
+            app.world().resource::<AnnouncerState>().last[LineKey::Shoved.index()],
+            Some(0)
+        );
+        let enemy_name = app
+            .world_mut()
+            .query_filtered::<&FighterName, With<EnemyFighter>>()
+            .single(app.world())
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(
+            banner_text(&mut app),
+            fill_placeholders(
+                lines::pool(LineKey::Shoved)[0],
+                "Făt-Frumos",
+                &enemy_name,
+                0
+            )
+        );
+        // Bevy TimePlugin signals message maintenance in FixedPostUpdate;
+        // paused virtual time intentionally retains already-read storage.
+        // See bevy_time-0.19.1/src/lib.rs:94–98. Never force maintenance,
+        // clear queues or unpause to manufacture an empty backing buffer.
+        assert!(matches!(
+            app.world()
+                .resource::<bevy::ecs::message::MessageRegistry>()
+                .should_update,
+            bevy::ecs::message::ShouldUpdateMessages::Waiting
+        ));
+        assert_eq!(app.world().resource::<Messages<CombatLogEvent>>().len(), 1);
+        assert_eq!(
+            app.world()
+                .resource::<Messages<EffectLifecycleEvent>>()
+                .len(),
+            2
+        );
+        println!(
+            "SHOVE_FULL_ANNOUNCER_CONTRACT player_before={player_before:?} player_after={:?} enemy_before={enemy_before:?} enemy_after={:?} positions_before={positions_before:?} positions_after={:?} owner_before={owner_before:?} owner_after={:?} held_frames=4 turn=Enemy busy=true emission_once=true announcer_consumed_once=true backing_storage_retained=1/2 registry=Waiting",
+            pools::<PlayerFighter>(&mut app),
+            pools::<EnemyFighter>(&mut app),
+            app.world().resource::<crate::combat::DuelPositions>(),
+            app.world().resource::<CombatEffects>().0.checkpoint()
+        );
+    }
+
+    #[test]
+    fn shove_announcer_change_retains_all_other_pool_selection_and_draws() {
+        let mut state = AnnouncerState::default();
+        let mut actual = ChaCha8Rng::seed_from_u64(169);
+        let mut expected = actual.clone();
+        for key in LineKey::ALL
+            .into_iter()
+            .filter(|key| *key != LineKey::Shoved)
+        {
+            let mut last = None;
+            for _ in 0..10 {
+                let pool = lines::pool(key);
+                let index = pick_index(pool.len(), last, &mut expected);
+                let line = state.compose(key, "A", "B", 7, &mut actual);
+                assert_eq!(line, fill_placeholders(pool[index], "A", "B", 7));
+                assert_eq!(
+                    actual, expected,
+                    "existing {key:?} draw schedule must remain identical"
+                );
+                last = Some(index);
+            }
         }
     }
 

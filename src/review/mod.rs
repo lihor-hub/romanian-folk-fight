@@ -297,6 +297,16 @@ fn advance_virtual_time(virtual_time: &mut Time<Virtual>, seconds: f32) {
     virtual_time.advance_by(std::time::Duration::from_secs_f32(seconds.max(0.0)));
 }
 
+/// Native diagnostic replay of the existing JSON command/handler operation.
+/// No browser setter or production behavior is added by this test seam.
+#[cfg(test)]
+pub(crate) fn replay_advance_time_command_for_test(json: &str, clock: &mut Time<Virtual>) {
+    let ReviewCommand::AdvanceTime { seconds } = serde_json::from_str(json).unwrap() else {
+        panic!("clock probe expects the existing AdvanceTime command");
+    };
+    advance_virtual_time(clock, seconds);
+}
+
 fn set_virtual_time_elapsed(virtual_time: &mut Time<Virtual>, seconds: f32) {
     let target = std::time::Duration::from_secs_f32(seconds.max(0.0));
     virtual_time.advance_by(target.saturating_sub(virtual_time.elapsed()));

@@ -330,6 +330,26 @@ impl FootworkStep {
     }
 }
 
+/// Native acceptance diagnostics only; never published by the review bridge.
+#[cfg(test)]
+pub(crate) fn shove_footwork_sample(
+    world: &mut World,
+    side: CombatSide,
+) -> Option<(f32, f32, Duration, Duration)> {
+    world
+        .query::<(&FootworkStep, Has<PlayerFighter>)>()
+        .iter(world)
+        .find(|(_, player)| *player == (side == CombatSide::Player))
+        .map(|(step, _)| {
+            (
+                step.from_x,
+                step.to_x,
+                step.timer.elapsed(),
+                step.timer.duration(),
+            )
+        })
+}
+
 /// X of a fighter tweening between authoritative positions at `progress` in
 /// `0..=1`: a cubic ease-out from `from_x` landing exactly on `to_x`.
 /// Position is semantic state, not decoration, so reduced motion (#200)
@@ -607,6 +627,41 @@ fn animate_combat_events(
             CombatEvent::Guarded => {
                 if let Ok((entity, _, _, _, mut pose)) = attacker {
                     set_cutout_pose(&mut commands, entity, CutoutPose::Block, &mut pose);
+                }
+            }
+            CombatEvent::Shoved {
+                source,
+                target,
+                from,
+                to,
+            } => {
+                debug_assert_eq!(source, actor);
+                debug_assert_eq!(target, actor.opponent());
+                if let Ok((entity, mut clip, mut anim, mut sprite, mut pose)) = attacker {
+                    set_clip(
+                        FighterClip::Attack,
+                        &mut clip,
+                        &mut anim,
+                        sprite.as_deref_mut(),
+                    );
+                    set_cutout_pose(&mut commands, entity, CutoutPose::Attack, &mut pose);
+                    commands
+                        .entity(entity)
+                        .insert(AttackLunge::for_side(source));
+                }
+                if let Ok((entity, mut clip, mut anim, mut sprite, mut pose)) = defender
+                    && *clip != FighterClip::Ko
+                {
+                    set_clip(
+                        FighterClip::StepBack,
+                        &mut clip,
+                        &mut anim,
+                        sprite.as_deref_mut(),
+                    );
+                    set_cutout_pose(&mut commands, entity, CutoutPose::StepBack, &mut pose);
+                    commands
+                        .entity(entity)
+                        .insert(FootworkStep::new(from.x_of(target), to.x_of(target)));
                 }
             }
             CombatEvent::Rested { .. } | CombatEvent::OutOfStamina => {}

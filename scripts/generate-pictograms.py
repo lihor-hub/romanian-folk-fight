@@ -184,6 +184,8 @@ PICTOGRAMS = {
     "block": block,
     "rest": rest,
     "step-forward": step_forward,
+    # #169: reuse the existing positional pictogram; no new art design.
+    "imbrancire": step_forward,
     "step-back": step_back,
     "leap-forward": leap_forward,
 }

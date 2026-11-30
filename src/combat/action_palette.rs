@@ -70,8 +70,8 @@ use super::hud::{ActionBarRoot, HudScreen};
 use super::position::{CombatSide, DuelPositions};
 use super::systems::{CombatEffects, CombatPresentation, CombatTurn, PlayerActionEvent};
 
-#[cfg(test)]
 use crate::theme::PANEL_BORDER_INSET;
+pub(super) mod desktop_fit;
 
 const ACTION_BAR_PADDING: f32 = 8.0;
 
@@ -81,7 +81,7 @@ const BANNER_WIDTH: f32 = 200.0;
 /// Left/bottom margin anchoring the banner to the stage's lower-left corner.
 const BANNER_MARGIN: f32 = 16.0;
 /// Hard cap on the banner's height, as a percentage of the letterboxed
-/// stage. §3 sketched "~65%", but eight rows at the [`MIN_TOUCH_TARGET`]
+/// stage. §3 sketched "~65%", but nine rows at the [`MIN_TOUCH_TARGET`]
 /// accessibility floor plus four group headers cannot physically fit 65% of
 /// the 600px design stage, so the cap yields to the floor (the touch-targets
 /// web-smoke scenario gates it): 85% never truncates the nominal content
@@ -270,7 +270,7 @@ impl ActionPictograms {
     }
 }
 
-/// Loads the eight real actions' pictograms. A descriptor registered via
+/// Loads the nine real actions' pictograms. A descriptor registered via
 /// [`ExtraDescriptors`] has no entry here and renders the ASCII fallback,
 /// exactly like a missing file would.
 pub(super) fn load_action_pictograms(
@@ -415,8 +415,9 @@ pub(super) fn spawn_action_bar(
 /// capped at [`BANNER_MAX_HEIGHT_PERCENT`] of the letterboxed stage the HUD
 /// root is sized to), holding the four labeled groups of
 /// [`BANNER_CATEGORY_ORDER`] in decision order, one [`spawn_banner_row`]
-/// per descriptor. The staging clamp (`arena::staging::STAGE_MIN_X`)
-/// guarantees fighters never walk more than a sliver behind it.
+/// per descriptor. The inner viewport scrolls when the live safe interval
+/// is shorter than its intrinsic height; desktop_fit checks actual/rest
+/// fighter footprints rather than assuming the left column is always free.
 ///
 /// Tab order (#213): the single [`TabGroup`] walks the tree in spawn order,
 /// so keyboard focus follows the same group-by-group decision order the eye
@@ -442,6 +443,13 @@ fn spawn_desktop_banner(
 
     let mut descriptors = generate_action_descriptors(&DescriptorContext::spawn_placeholder());
     descriptors.extend(extra.0.iter().cloned());
+    let groups = banner_groups(&descriptors);
+    let rows = descriptors.len() as f32;
+    let count = groups.len() as f32;
+    let required_height = rows * (BANNER_ROW_HEIGHT + BANNER_ROW_GAP)
+        + count * BANNER_HEADER_HEIGHT
+        + (count - 1.0).max(0.0) * BANNER_GROUP_GAP
+        + ACTION_BAR_PADDING.max(PANEL_BORDER_INSET) * 2.0;
 
     parent
         .spawn((
@@ -453,33 +461,50 @@ fn spawn_desktop_banner(
             TabGroup::new(0),
         ))
         .with_children(|banner| {
-            for (category, members) in banner_groups(&descriptors) {
-                banner
-                    .spawn(Node {
+            banner
+                .spawn((
+                    Node {
+                        min_height: Val::Px(0.0),
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(BANNER_ROW_GAP),
+                        flex_shrink: 1.0,
+                        row_gap: Val::Px(BANNER_GROUP_GAP),
+                        overflow: Overflow::scroll_y(),
                         ..default()
-                    })
-                    .with_children(|group| {
-                        group
+                    },
+                    crate::ui_widgets::Scrollable,
+                    ScrollPosition::default(),
+                    desktop_fit::DesktopBannerViewport { required_height },
+                ))
+                .with_children(|scroll| {
+                    for (category, members) in groups {
+                        scroll
                             .spawn(Node {
-                                height: Val::Px(BANNER_HEADER_HEIGHT),
-                                align_items: AlignItems::Center,
+                                flex_direction: FlexDirection::Column,
+                                flex_shrink: 0.0,
+                                row_gap: Val::Px(BANNER_ROW_GAP),
                                 ..default()
                             })
-                            .with_children(|header| {
-                                header.spawn((
-                                    Text::new(banner_category_label(category)),
-                                    ui_font.text_font_bold(11.0),
-                                    TextColor(GOLD),
-                                    BannerGroupHeader(category),
-                                ));
+                            .with_children(|group| {
+                                group
+                                    .spawn(Node {
+                                        height: Val::Px(BANNER_HEADER_HEIGHT),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|header| {
+                                        header.spawn((
+                                            Text::new(banner_category_label(category)),
+                                            ui_font.text_font_bold(11.0),
+                                            TextColor(GOLD),
+                                            BannerGroupHeader(category),
+                                        ));
+                                    });
+                                for descriptor in &members {
+                                    spawn_banner_row(group, descriptor, ui_font, icons);
+                                }
                             });
-                        for descriptor in &members {
-                            spawn_banner_row(group, descriptor, ui_font, icons);
-                        }
-                    });
-            }
+                    }
+                });
         });
 }
 
@@ -1391,14 +1416,12 @@ fn banner_effective_padding() -> f32 {
     ACTION_BAR_PADDING.max(PANEL_BORDER_INSET)
 }
 
-/// The banner's nominal occupied height for the eight real actions in four
-/// groups, as a pure function of the layout constants: rows, headers, the
-/// row gap after each header/between rows, the inter-group gaps, and the
-/// merged panel padding. The geometry test proves this stays within
-/// [`BANNER_MAX_HEIGHT_PERCENT`] of the 600px design stage.
+/// Registry-derived nominal nine-row height, including headers, gaps and
+/// merged padding. It exceeds the600px cap: real keyboard/clip tests prove
+/// scrolling reachability instead of falsely asserting all content fits.
 #[cfg(test)]
 fn banner_occupied_height() -> f32 {
-    let rows = 8.0;
+    let rows = super::actions::ALL_ACTIONS.len() as f32;
     let groups = 4.0;
     rows * BANNER_ROW_HEIGHT
         + groups * BANNER_HEADER_HEIGHT
@@ -1411,6 +1434,7 @@ fn banner_occupied_height() -> f32 {
 
 #[cfg(test)]
 mod tests {
+    mod shove_layout;
     use super::super::hud::HudScreen;
     use super::super::systems::{CombatPlugin, CombatRng, CombatSide};
     use super::*;
@@ -1617,9 +1641,9 @@ mod tests {
     // --- pure descriptor generation used by the palette ---
 
     #[test]
-    fn spawn_placeholder_produces_all_eight_actions_with_no_disabled_reason() {
+    fn spawn_placeholder_produces_all_nine_actions_with_no_disabled_reason() {
         let descriptors = generate_action_descriptors(&DescriptorContext::spawn_placeholder());
-        assert_eq!(descriptors.len(), 8);
+        assert_eq!(descriptors.len(), 9);
     }
 
     // --- headless screen behavior (moved from the pre-#189 hud.rs) ---
@@ -1741,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn entering_fight_spawns_all_eight_action_buttons() {
+    fn entering_fight_spawns_all_nine_action_buttons() {
         let mut app = test_app();
         let buttons = app
             .world_mut()
@@ -1749,8 +1773,8 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(
-            buttons, 8,
-            "five combat buttons plus three movement buttons"
+            buttons, 9,
+            "three strikes, two defense, three movement and one recovery"
         );
     }
 
@@ -1763,7 +1787,7 @@ mod tests {
             .query::<&ActionGlyph>()
             .iter(app.world())
             .count();
-        assert_eq!(glyphs, 8, "every action row has a pictogram tile");
+        assert_eq!(glyphs, 9, "every action row has a pictogram tile");
 
         let node = app
             .world_mut()
@@ -1773,29 +1797,27 @@ mod tests {
         assert_eq!(node.left, Val::Px(BANNER_MARGIN), "anchored left:16");
         assert_eq!(node.bottom, Val::Px(BANNER_MARGIN), "anchored bottom:16");
         assert_eq!(node.width, Val::Px(BANNER_WIDTH), "~200px wide column");
+        // test_app already ran app.update and the production fitter, even
+        // without UiPlugin layout. Its initially-percent cap is now pixels;
+        // the old Percent premise depended on the removed zero-height return.
         assert_eq!(
             node.max_height,
-            Val::Percent(BANNER_MAX_HEIGHT_PERCENT),
-            "hard-capped at ~65% of the letterboxed stage"
+            Val::Px(
+                app.world().resource::<LetterboxRect>().size.y * BANNER_MAX_HEIGHT_PERCENT / 100.0
+            ),
+            "post-fit85% ceiling in this no-UILayout fixture"
         );
         assert_eq!(node.flex_direction, FlexDirection::Column);
     }
 
-    /// The height budget as pure geometry: the eight rows across four
-    /// labeled groups — including headers, gaps, and the embroidered
-    /// panel's merged padding — fit within [`BANNER_MAX_HEIGHT_PERCENT`] of
-    /// the 600px design stage, so the `max_height` cap above never actually
-    /// truncates the nominal content (rows sit at the accessibility floor,
-    /// see [`BANNER_ROW_HEIGHT`]).
+    /// Nine full-size targets require scrolling at600, not a raised cap.
     #[test]
-    fn banner_nominal_content_fits_the_stage_height_budget() {
-        const STAGE_DESIGN_HEIGHT: f32 = 600.0;
-        assert!(
-            banner_occupied_height() <= STAGE_DESIGN_HEIGHT * BANNER_MAX_HEIGHT_PERCENT / 100.0,
-            "banner content ({}) must fit {}% of the {STAGE_DESIGN_HEIGHT}px stage",
-            banner_occupied_height(),
-            BANNER_MAX_HEIGHT_PERCENT
-        );
+    fn banner_nominal_content_preserves_registry_count_and_scroll_budget() {
+        assert_eq!(super::super::actions::ALL_ACTIONS.len(), 9);
+        assert_eq!(banner_occupied_height(), 542.0);
+        assert_eq!(BANNER_MAX_HEIGHT_PERCENT, 85.0);
+        assert!(banner_occupied_height() > 600.0 * BANNER_MAX_HEIGHT_PERCENT / 100.0);
+        const { assert!(BANNER_ROW_HEIGHT >= MIN_TOUCH_TARGET) };
     }
 
     /// Every banner action row is an interactive target, so its minimum
@@ -1849,6 +1871,7 @@ mod tests {
                 "step-back",
                 "header:Defense",
                 "block",
+                "imbrancire",
                 "header:Utility",
                 "rest",
             ],
@@ -2175,8 +2198,8 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(
-            buttons, 9,
-            "eight real descriptors plus the test-registered ninth"
+            buttons, 10,
+            "nine real descriptors plus the test-registered tenth"
         );
 
         let extra_button = find_button(&mut app, "test-extra-action");
@@ -2207,14 +2230,14 @@ mod tests {
     }
 
     #[test]
-    fn without_a_test_registration_the_palette_stays_at_eight_buttons() {
+    fn without_a_test_registration_the_palette_stays_at_nine_buttons() {
         let mut app = test_app();
         let buttons = app
             .world_mut()
             .query_filtered::<(), (With<ActionButton>, With<Button>)>()
             .iter(app.world())
             .count();
-        assert_eq!(buttons, 8, "ExtraDescriptors defaults to empty");
+        assert_eq!(buttons, 9, "ExtraDescriptors defaults to empty");
     }
 
     // --- phone category disclosure (#199) ---
@@ -2336,7 +2359,7 @@ mod tests {
             press_button(&mut app, defense_button);
             assert_eq!(
                 action_button_ids(&mut app),
-                vec!["block"],
+                vec!["block", "imbrancire"],
                 "switching to Defense shows only its action, never both categories at once"
             );
         }
@@ -2447,7 +2470,7 @@ mod tests {
         #[test]
         fn crossing_into_mobile_at_runtime_rebuilds_categories_from_the_flat_row() {
             let mut app = test_app();
-            assert_eq!(action_button_ids(&mut app).len(), 8, "starts desktop-flat");
+            assert_eq!(action_button_ids(&mut app).len(), 9, "starts desktop-flat");
 
             app.world_mut()
                 .resource_mut::<ViewportInfo>()
@@ -2473,7 +2496,7 @@ mod tests {
         }
 
         #[test]
-        fn crossing_back_to_desktop_at_runtime_restores_the_flat_eight_button_row() {
+        fn crossing_back_to_desktop_at_runtime_restores_the_flat_nine_button_row() {
             let mut app = mobile_test_app();
             let strikes_button = find_category_button(&mut app, ActionCategory::Strikes);
             press_button(&mut app, strikes_button);
@@ -2486,7 +2509,7 @@ mod tests {
 
             assert_eq!(
                 action_button_ids(&mut app).len(),
-                8,
+                9,
                 "back to the full desktop row"
             );
             let categories = app
@@ -2716,7 +2739,7 @@ mod tests {
         }
 
         #[test]
-        fn desktop_tab_order_matches_the_eight_visible_buttons_left_to_right() {
+        fn desktop_tab_order_matches_the_nine_visible_buttons_left_to_right() {
             let mut app = test_app();
 
             // #216: the HUD's ⏸ button is its own `TabGroup::new(-1)`,
@@ -2736,6 +2759,7 @@ mod tests {
                 "leap-forward",
                 "step-back",
                 "block",
+                "imbrancire",
                 "rest",
             ];
             let mut seen = Vec::new();

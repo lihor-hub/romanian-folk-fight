@@ -200,6 +200,16 @@ pub fn log_line(actor: &str, opponent: &str, event: CombatEvent) -> String {
             format!("{actor} înaintează în arenă.")
         }
         CombatEvent::Moved { .. } => format!("{actor} se retrage un pas."),
+        CombatEvent::Shoved {
+            target, from, to, ..
+        } => {
+            let distance = (to.x_of(target) - from.x_of(target)).abs();
+            if distance == 0.0 {
+                format!("{actor} îl îmbrâncește pe {opponent}, dar peretele oprește deplasarea.")
+            } else {
+                format!("{actor} îl îmbrâncește pe {opponent}: {distance} unități.")
+            }
+        }
         CombatEvent::OutOfStamina => format!("{actor} nu are destulă stamina!"),
         CombatEvent::Defeated => format!("{opponent} este învins!"),
     }
@@ -957,6 +967,42 @@ mod tests {
         assert_eq!(bar_percent(140, 70), 100.0, "overheal clamps to full");
         assert_eq!(bar_percent(-5, 100), 0.0, "never below the track");
         assert_eq!(bar_percent(10, 0), 0.0, "degenerate max renders empty");
+    }
+
+    #[test]
+    fn shove_log_uses_actual_target_distance_including_partial_and_zero_clamps() {
+        let from = DuelPositions::starting();
+        for distance in [110.0, 0.25, 0.0] {
+            let to = DuelPositions {
+                enemy_x: from.enemy_x + distance,
+                ..from
+            };
+            let line = log_line(
+                "Făt-Frumos",
+                "Strigoi",
+                CombatEvent::Shoved {
+                    source: CombatSide::Player,
+                    target: CombatSide::Enemy,
+                    from,
+                    to,
+                },
+            );
+            if distance == 0.0 {
+                assert_eq!(
+                    line,
+                    "Făt-Frumos îl îmbrâncește pe Strigoi, dar peretele oprește deplasarea."
+                );
+            } else {
+                assert_eq!(
+                    line,
+                    format!("Făt-Frumos îl îmbrâncește pe Strigoi: {distance} unități.")
+                );
+            }
+            assert!(
+                !line.contains("daune"),
+                "a shove log must not invent damage"
+            );
+        }
     }
 
     #[test]

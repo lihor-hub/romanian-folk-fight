@@ -131,6 +131,8 @@ pub enum RemovalReason {
     Expired,
     Cured,
     Replaced,
+    /// Canonical Guard was cancelled by an accepted shove, not cured/expired.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +463,24 @@ impl ActiveEffects {
             }
         });
         Ok(events)
+    }
+
+    /// Shove cancels only canonical Guard, even though Guard is uncurable.
+    /// No duration advancement, arbitrary-ID removal or sequence reset.
+    pub(super) fn cancel_guard(&mut self, target: CombatSide) -> Vec<LifecycleEvent> {
+        let mut events = Vec::new();
+        self.instances.retain(|effect| {
+            if effect.target == target && effect.definition.id == GUARD_ID {
+                events.push(LifecycleEvent::Removed {
+                    effect: effect.clone(),
+                    reason: RemovalReason::Cancelled,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        events
     }
 
     pub(super) fn action_boundary(&self, target: CombatSide) -> ActionBoundary {
