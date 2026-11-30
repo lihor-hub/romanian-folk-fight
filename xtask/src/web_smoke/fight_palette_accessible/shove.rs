@@ -4,6 +4,11 @@
 use super::*;
 use serde_json::{Value, json};
 
+// Existing effects bridge Debug wire, including the terminal-state flag.
+// Do not accept bare sides or substring-match a finished combat turn.
+const PLAYER_TURN: &str = "CombatTurn { side: Player, over: false }";
+const ENEMY_TURN: &str = "CombatTurn { side: Enemy, over: false }";
+
 #[derive(serde::Deserialize, Debug, Clone, PartialEq)]
 struct Combat {
     owner_checkpoint: String,
@@ -92,9 +97,9 @@ fn validate_endpoint(before: &Value, after: &Value) -> Result<(), String> {
     let (a, b) = (combat(before)?, combat(after)?);
     let (from, to) = (motion(before)?, motion(after)?);
     let near = |a: f32, b: f32| a.is_finite() && b.is_finite() && (a - b).abs() < 0.02;
-    if a.turn != "Player"
+    if a.turn != PLAYER_TURN
         || a.presentation_busy
-        || b.turn != "Enemy"
+        || b.turn != ENEMY_TURN
         || !b.presentation_busy
         || a.rng_word_pos != b.rng_word_pos
         || a.next_roll != b.next_roll
@@ -113,6 +118,25 @@ fn validate_endpoint(before: &Value, after: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn record_initial(initial: &Value, chronology: &mut Vec<Value>) -> Result<(), String> {
+    // Preserve existing raw observations even if parsing/quiescence rejects.
+    chronology.push(json!({"phase":"after-original-130-162","observation":initial}));
+    let state = combat(initial)?;
+    if state.turn != PLAYER_TURN || state.presentation_busy {
+        return Err(format!(
+            "preparation did not start at quiescent player turn: {state:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn save_chronology(dir: &std::path::Path, chronology: &[Value]) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(chronology).map_err(|e| e.to_string())?;
+    artifacts::write_artifact(dir, "shove-chronology.json", bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn exercise(
     checkpoint: &Checkpoint,
     viewport: &ViewportSpec,
@@ -124,13 +148,8 @@ pub(super) fn exercise(
     let mut chronology = Vec::new();
     let result = exercise_phone(checkpoint, viewport, dir, &mut chronology);
     // Retain preparation/settings/first endpoint evidence even on failure.
-    let saved = serde_json::to_vec_pretty(&chronology)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| {
-            artifacts::write_artifact(dir, "shove-chronology.json", bytes)
-                .map_err(|e| e.to_string())
-        });
-    result.and(saved.map(|_| ()))
+    let saved = save_chronology(dir, &chronology);
+    result.and(saved)
 }
 
 fn exercise_phone(
@@ -142,11 +161,7 @@ fn exercise_phone(
     // #130 and #162 already captured and validated in this very session.
     // No reseed, fixture reset, RNG search, or manual effect removal.
     let initial = observe(checkpoint)?;
-    let initial_state = combat(&initial)?;
-    if initial_state.turn != "Player" || initial_state.presentation_busy {
-        return Err("preparation did not start at quiescent player turn".into());
-    }
-    chronology.push(json!({"phase":"after-original-130-162","observation":initial}));
+    record_initial(&initial, chronology)?;
     for round in 1..=3 {
         open_category(checkpoint, "utility")?;
         focus_action(checkpoint, "rest")?;
@@ -162,12 +177,12 @@ fn exercise_phone(
             checkpoint.wait_for_frame()?;
             let current = observe(checkpoint)?;
             let state = combat(&current)?;
-            if !accepted && state.turn == "Enemy" && state.presentation_busy {
+            if !accepted && state.turn == ENEMY_TURN && state.presentation_busy {
                 accepted = true;
                 chronology
                     .push(json!({"phase":"rest-accepted","round":round,"observation":current}));
             }
-            if accepted && state.turn == "Player" && !state.presentation_busy {
+            if accepted && state.turn == PLAYER_TURN && !state.presentation_busy {
                 completed = Some(current);
                 break;
             }
@@ -302,9 +317,105 @@ fn exercise_phone(
 mod tests {
     use super::*;
     fn fixture(after: bool) -> Value {
-        json!({"palette":{"effects":{"owner_checkpoint":"owner","rng_word_pos":"17","next_roll":42,"turn":if after {"Enemy"} else {"Player"},"presentation_busy":after}},
+        // Player spelling captured in CI46330240030; Enemy uses the same
+        // producer's Debug protocol. Independent of consumer constants.
+        json!({"palette":{"effects":{"owner_checkpoint":"owner","rng_word_pos":"17","next_roll":42,"turn":if after {"CombatTurn { side: Enemy, over: false }"} else {"CombatTurn { side: Player, over: false }"},"presentation_busy":after}},
             "motion":{"player_x":-30.,"player_staged_x":-30.,"enemy_x":if after {220.} else {110.},"enemy_staged_x":if after {220.} else {110.}}})
     }
+    #[test]
+    fn shove_initial_uses_actual_ci_turn_protocol_and_fails_closed() {
+        let initial = fixture(false);
+        let mut chronology = Vec::new();
+        assert!(record_initial(&initial, &mut chronology).is_ok());
+        assert_eq!(chronology[0]["observation"], initial);
+        for wire in [
+            "Player",
+            "Enemy",
+            "CombatTurn { side: Player, over: true }",
+            "CombatTurn { side: Enemy, over: false }",
+            "CombatTurn{ side: Player, over: false }",
+        ] {
+            let mut bad = initial.clone();
+            bad["palette"]["effects"]["turn"] = json!(wire);
+            let mut chronology = Vec::new();
+            assert!(
+                record_initial(&bad, &mut chronology).is_err(),
+                "accepted {wire}"
+            );
+            assert_eq!(chronology[0]["observation"], bad);
+        }
+        let mut busy = initial;
+        busy["palette"]["effects"]["presentation_busy"] = json!(true);
+        assert!(record_initial(&busy, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn shove_validator_rejects_bare_finished_malformed_and_wrong_side_wire() {
+        let before = fixture(false);
+        let after = fixture(true);
+        for wire in [
+            "Player",
+            "Enemy",
+            "CombatTurn { side: Player, over: true }",
+            "CombatTurn { side: Enemy, over: false }",
+            "CombatTurn{ side: Player, over: false }",
+        ] {
+            let mut bad = before.clone();
+            bad["palette"]["effects"]["turn"] = json!(wire);
+            assert!(
+                validate_endpoint(&bad, &after).is_err(),
+                "accepted start {wire}"
+            );
+        }
+        for wire in [
+            "Enemy",
+            "Player",
+            "CombatTurn { side: Enemy, over: true }",
+            "CombatTurn { side: Player, over: false }",
+            "CombatTurn{ side: Enemy, over: false }",
+        ] {
+            let mut bad = after.clone();
+            bad["palette"]["effects"]["turn"] = json!(wire);
+            assert!(
+                validate_endpoint(&before, &bad).is_err(),
+                "accepted endpoint {wire}"
+            );
+        }
+        let mut busy = before;
+        busy["palette"]["effects"]["presentation_busy"] = json!(true);
+        assert!(validate_endpoint(&busy, &after).is_err());
+    }
+
+    #[test]
+    fn shove_failure_flushes_the_rejected_initial_raw_observation() {
+        let mut initial = fixture(false);
+        initial["palette"]["effects"]["presentation_busy"] = json!(true);
+        initial["opaque_existing_fact"] = json!({"preserve":[1,2,3]});
+        let mut chronology = Vec::new();
+        let result = record_initial(&initial, &mut chronology);
+        assert!(result.is_err());
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "shove-failure-chronology-{}-{nonce}",
+            std::process::id()
+        ));
+        // Production checkpoint_dir already exists; mirror that caller setup.
+        std::fs::create_dir_all(&dir).unwrap();
+        // Same unconditional shared flusher then Result::and as exercise().
+        let saved = save_chronology(&dir, &chronology);
+        assert!(saved.is_ok());
+        assert!(result.and(saved).is_err());
+        let bytes = std::fs::read(dir.join("shove-chronology.json")).unwrap();
+        let flushed: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0]["phase"], "after-original-130-162");
+        assert_eq!(flushed[0]["observation"], initial);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn shove_validator_requires_actual_transform_not_only_staged_and_no_rng_reply() {
         let before = fixture(false);
