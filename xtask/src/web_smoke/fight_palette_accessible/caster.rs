@@ -647,6 +647,342 @@ fn journey(
     )?;
     let actual_a11y = capture_actual_a11y(checkpoint, dir, phone)?;
     trace.push(json!({"phase":"reloaded-next-fight-depleted-cast-inert","observation":observe(checkpoint)?,"actual_browser_a11y":actual_a11y}));
+    rest_reader_tail(checkpoint, viewport, dir, phone, trace)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestTailStep {
+    Clock(bool),
+    Depleted,
+    FocusRest,
+    Enter,
+    Reply,
+    FocusCast,
+    Baseline,
+    RecoveredPng,
+    LogFocus,
+    BottomPng,
+    HomePng,
+    EndPng,
+}
+fn rest_ready(value: &Value, save: &Value) -> Result<(), String> {
+    unchanged_motion(value, value)?;
+    let effects = &value["palette"]["effects"];
+    if !ready(value)
+        || &value["save"] != save
+        || !effects["owner_checkpoint"].is_string()
+        || !effects["rng_word_pos"].is_string()
+        || !effects["next_roll"].is_u64()
+    {
+        return Err(format!(
+            "Rest tail requires ready Player/finite evidence/unchanged safe checkpoint: {value}"
+        ));
+    }
+    Ok(())
+}
+fn rest_affordable(
+    value: &Value,
+    save: &Value,
+    phone: bool,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    rest_ready(value, save)?;
+    assert_membership(value, phone, width, height)?;
+    if value["palette"]["focus"]["focused_is_disabled"] != false
+        || value["palette"]["focus"]["focused_reason_text"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase().contains("insuf"))
+    {
+        return Err(format!(
+            "actual Cast still mana-disabled after ONE real Rest/reply: {value}"
+        ));
+    }
+    Ok(())
+}
+fn rest_log_focused(value: &Value) -> Result<bool, String> {
+    let logs = value["palette"]["effects"]["layout"]["logs"]
+        .as_array()
+        .filter(|v| v.len() == 1)
+        .ok_or("missing/ambiguous actual Log rectangle")?;
+    let rect = box_rect(&logs[0])?;
+    let a11y = &value["a11y"];
+    if a11y["focused_rect"].is_null() {
+        return Ok(false);
+    }
+    let focused = box_rect(&a11y["focused_rect"])?;
+    Ok(focused == rect
+        && a11y["focused_entity"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        && a11y.get("focused_label").is_some_and(Value::is_null)
+        && a11y["focus_marker_visible"] == true
+        && value["palette"].get("focus").is_some_and(Value::is_null))
+}
+fn rest_readonly(
+    before: &Value,
+    after: &Value,
+    phase: &str,
+    trace: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut delta = Vec::new();
+    core_differences(&core(before), &core(after), "", &mut delta);
+    trace.push(json!({"phase":phase,"observation":after,"before_core":core(before),"after_core":core(after),"field_differences":delta}));
+    unchanged_motion(before, after)?;
+    if core(before) != core(after) || !ready(after) || before["save"] != after["save"] {
+        return Err(format!(
+            "{phase}: settled read-only full core/save drift: {delta:?}; {after}"
+        ));
+    }
+    Ok(())
+}
+fn prove_rest_tail(
+    trace: &mut Vec<Value>,
+    phone: bool,
+    width: f64,
+    height: f64,
+    mut step: impl FnMut(RestTailStep, &mut Vec<Value>) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mut phase = RestTailStep::Clock(false);
+    let result = (|| {
+        step(phase, trace)?; // Existing consumed ACK; NEVER pause live Rest/reply.
+        phase = RestTailStep::Depleted;
+        let before = step(phase, trace)?;
+        trace.push(json!({"phase":"rest-prior-depleted-before-validation","observation":before}));
+        depleted_baseline(&before, phone, width, height)?;
+        let save = &before["save"];
+        phase = RestTailStep::FocusRest;
+        let focused = step(phase, trace)?;
+        trace.push(json!({"phase":"rest-focused-before-validation","observation":focused}));
+        rest_ready(&focused, save)?;
+        let palette = &focused["palette"];
+        if palette["focus"]["focused_id"] != "rest"
+            || palette["focus"]["focused_is_category"] != false
+            || palette["focus"]["focused_is_disabled"] != false
+            || (!phone && (palette["button_count"] != 11 || palette["fits"] != true))
+            || (phone
+                && (palette["phone"]["visible_category_count"] != 6
+                    || palette["button_count"] != 1
+                    || palette["phone"]["open_category"] != "utility"
+                    || palette["phone"]["open_action_ids"] != json!(["rest"])
+                    || palette["phone"]["fits_in_window"] != true
+                    || palette["phone"]["min_target_size"]
+                        .as_f64()
+                        .is_none_or(|v| !v.is_finite() || v < 44.)))
+        {
+            return Err(format!(
+                "ONE ordinary Rest must be real focused enabled action with caster membership: {focused}"
+            ));
+        }
+        phase = RestTailStep::Enter;
+        let input_record = trace.len();
+        trace.push(json!({"phase":"rest-real-Enter-input-attempt","action":"rest","focused_before":focused,"transport_returned":false}));
+        step(phase, trace)?; // Exactly ONE activation, NEVER retry.
+        trace[input_record]["transport_returned"] = json!(true);
+        phase = RestTailStep::Reply;
+        let reply_start = trace.len();
+        let settled = step(phase, trace)?;
+        let transient = trace[reply_start..].iter().any(|r| {
+            let effects = &r["observation"]["palette"]["effects"];
+            effects["presentation_busy"] == true || effects["turn"] == ENEMY
+        });
+        trace.push(json!({"phase":"rest-natural-reply-settled-before-validation","observation":settled,"transient_enemy_or_busy_observed":transient,"coalescence_allowed":true,"effect_checkpoint_is_NOT_action_ordinal":true}));
+        // A legitimate coalesced ready observation is allowed. Positive evidence
+        // is the UNION of one input, affordable Cast and actual mana/log PNGs.
+        // Rested/AI/narration may draw RNG; no across-action inertness assertion.
+        rest_ready(&settled, save)?;
+        phase = RestTailStep::FocusCast;
+        let affordable = step(phase, trace)?;
+        trace.push(
+            json!({"phase":"rest-affordable-Cast-before-validation","observation":affordable}),
+        );
+        rest_affordable(&affordable, save, phone, width, height)?;
+        phase = RestTailStep::Clock(true);
+        step(phase, trace)?; // Only AFTER actual reply has returned ready.
+        phase = RestTailStep::Baseline;
+        let baseline = step(phase, trace)?;
+        trace
+            .push(json!({"phase":"rest-settled-capture-before-validation","observation":baseline}));
+        rest_affordable(&baseline, save, phone, width, height)?;
+        phase = RestTailStep::RecoveredPng;
+        let mut after = step(phase, trace)?;
+        rest_readonly(&baseline, &after, "rest-recovered-post-PNG", trace)?;
+        rest_affordable(&after, save, phone, width, height)?;
+        if phone {
+            for next in [
+                RestTailStep::LogFocus,
+                RestTailStep::BottomPng,
+                RestTailStep::HomePng,
+                RestTailStep::EndPng,
+            ] {
+                phase = next;
+                after = step(phase, trace)?;
+                rest_readonly(
+                    &baseline,
+                    &after,
+                    &format!("rest-read-only-{phase:?}"),
+                    trace,
+                )?;
+                if !rest_log_focused(&after)? {
+                    return Err(format!(
+                        "read-only Log not actually focused with unique geometry/marker/no action: {after}"
+                    ));
+                }
+            }
+        }
+        trace.push(json!({"phase":"rest-reader-tail-protocol-complete","observation":after,"live_pool_evidence":"ACTUAL PNG must show10/50; NO numeric pool telemetry/save10 assertion","reader_evidence":"PHONE actual bottom/Home/End PNG content and overflow require inspection; NO byte/scroll-offset/native-as-raster claim"}));
+        Ok(after)
+    })();
+    if let Err(error) = &result {
+        trace.push(json!({"phase":"rest-reader-tail-fatal","failed_step":format!("{phase:?}"),"error":error}));
+    }
+    let cleanup = step(RestTailStep::Clock(false), trace);
+    if let Err(error) = &cleanup {
+        trace.push(json!({"phase":"rest-reader-tail-fatal","failed_step":"Clock(false) cleanup","error":error}));
+    }
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => Err(format!("{error}; false cleanup ALSO failed: {cleanup}")),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        (Ok(after), Ok(_)) => Ok(after),
+    }
+}
+fn rest_reader_tail(
+    checkpoint: &Checkpoint,
+    viewport: &ViewportSpec,
+    dir: &Path,
+    phone: bool,
+    trace: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut baseline = None;
+    prove_rest_tail(
+        trace,
+        phone,
+        viewport.width as f64,
+        viewport.height as f64,
+        |step, trace| {
+            match step {
+                RestTailStep::Clock(paused) => {
+                    clock(checkpoint, paused, trace)?;
+                    return Ok(Value::Null);
+                }
+                RestTailStep::FocusRest => {
+                    action(checkpoint, "rest", "utility", phone)?;
+                }
+                RestTailStep::Enter => {
+                    checkpoint.press_key("Enter")?;
+                    return Ok(Value::Null);
+                }
+                RestTailStep::Reply => return live_boundary(checkpoint, trace),
+                RestTailStep::FocusCast => {
+                    action(checkpoint, CAST, "spells", phone)?;
+                }
+                RestTailStep::RecoveredPng => {
+                    png(checkpoint, viewport, dir, "caster-rest-recovered.png")?
+                }
+                RestTailStep::LogFocus => {
+                    let before = baseline.as_ref().ok_or("missing read-only Rest baseline")?;
+                    let mut seen = HashSet::new();
+                    for _ in 0..100 {
+                        let value = record_observation(
+                            checkpoint,
+                            trace,
+                            "rest-Log-focus-raw-before-decode",
+                        )?;
+                        rest_readonly(before, &value, "rest-Log-focus-before-gate", trace)?;
+                        if rest_log_focused(&value)? {
+                            return Ok(value);
+                        }
+                        let entity = value["a11y"]["focused_entity"].clone();
+                        if let Some(id) = entity.as_str()
+                            && !seen.insert(id.to_owned())
+                        {
+                            return Err("real Log absent from complete focus cycle".into());
+                        }
+                        checkpoint.press_key("ArrowRight")?;
+                        let mut moved = false;
+                        for frame in 0..FOCUS_SETTLE_MAX_FRAMES {
+                            checkpoint.wait_for_frame()?;
+                            let value = record_observation(
+                                checkpoint,
+                                trace,
+                                &format!("rest-Log-focus-frame-{frame}-raw-before-decode"),
+                            )?;
+                            rest_readonly(
+                                before,
+                                &value,
+                                "rest-Log-focus-frame-before-gate",
+                                trace,
+                            )?;
+                            if value["a11y"]["focused_entity"] != entity {
+                                moved = true;
+                                break;
+                            }
+                        }
+                        if !moved {
+                            return Err("real ArrowRight failed to move Log focus".into());
+                        }
+                        // Allow only ordinary UI focus/outline layout settling;
+                        // every frame must ALREADY have the correct game core.
+                        for frame in 0..3 {
+                            checkpoint.wait_for_frame()?;
+                            let value = record_observation(
+                                checkpoint,
+                                trace,
+                                &format!("rest-Log-outline-frame-{frame}-raw-before-decode"),
+                            )?;
+                            rest_readonly(before, &value, "rest-Log-outline-before-gate", trace)?;
+                        }
+                    }
+                    return Err("real Log focus cycle exceeded existing100 bound".into());
+                }
+                RestTailStep::BottomPng | RestTailStep::HomePng | RestTailStep::EndPng => {
+                    if step != RestTailStep::BottomPng {
+                        checkpoint.press_key(if step == RestTailStep::HomePng {
+                            "Home"
+                        } else {
+                            "End"
+                        })?;
+                    }
+                    // UI layout only. Inspect EVERY frame before permitting further
+                    // work: never wait for a healed motion/game state.
+                    for frame in 0..3 {
+                        checkpoint.wait_for_frame()?;
+                        let value = record_observation(
+                            checkpoint,
+                            trace,
+                            &format!("rest-{step:?}-UI-frame-{frame}-raw-before-decode"),
+                        )?;
+                        rest_readonly(
+                            baseline.as_ref().ok_or("missing read-only baseline")?,
+                            &value,
+                            "rest-Log-UI-before-gate",
+                            trace,
+                        )?;
+                        if !rest_log_focused(&value)? {
+                            return Err("read-only Log lost actual focus".into());
+                        }
+                    }
+                    let name = match step {
+                        RestTailStep::BottomPng => "caster-rest-log-bottom.png",
+                        RestTailStep::HomePng => "caster-rest-log-home.png",
+                        _ => "caster-rest-log-end.png",
+                    };
+                    png(checkpoint, viewport, dir, name)?;
+                }
+                RestTailStep::Depleted | RestTailStep::Baseline => {}
+            }
+            let value = record_observation(
+                checkpoint,
+                trace,
+                &format!("rest-{step:?}-raw-before-decode"),
+            )?;
+            if step == RestTailStep::Baseline {
+                baseline = Some(value.clone());
+            }
+            Ok(value)
+        },
+    )?;
     Ok(())
 }
 

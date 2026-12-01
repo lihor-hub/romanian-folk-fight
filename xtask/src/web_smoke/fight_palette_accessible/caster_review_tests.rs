@@ -568,3 +568,326 @@ fn caster_review_actual_capability_exact_locked_configuration_only_never_empty_t
         "probe error cannot become unsupported fallback"
     );
 }
+
+// Synthetic tail protocol only; NOT real Rest, numeric pool or browser scroll proof.
+fn rest_tail_values() -> (Value, Value, Value, Value) {
+    let (_, mut depleted) = depleted_actual_pair();
+    let shape = phone();
+    depleted["palette"]["button_count"] = shape["palette"]["button_count"].clone();
+    depleted["palette"]["phone"] = shape["palette"]["phone"].clone();
+    depleted["palette"]["effects"]["layout"] = shape["palette"]["effects"]["layout"].clone();
+    let mut rest = depleted.clone();
+    rest["palette"]["focus"]["focused_id"] = json!("rest");
+    rest["palette"]["focus"]["focused_is_disabled"] = json!(false);
+    rest["palette"]["phone"]["open_category"] = json!("utility");
+    rest["palette"]["phone"]["open_action_ids"] = json!(["rest"]);
+    let mut recovered = depleted.clone();
+    recovered["palette"]["focus"]["focused_is_disabled"] = json!(false);
+    // Actual30bd9cf ready-Cast observation publishes the cost here even enabled.
+    recovered["palette"]["focus"]["focused_reason_text"] = json!("-5 mana");
+    // Rested and actual NPC/narration draws are legal. No fake live mana field.
+    recovered["palette"]["effects"]["rng_word_pos"] = json!("999");
+    let mut log = recovered.clone();
+    log["palette"]["focus"] = Value::Null;
+    log["a11y"] = json!({"focused_entity":"UNIT-log","focused_label":null,"focus_marker_visible":true,"focused_rect":log["palette"]["effects"]["layout"]["logs"][0]});
+    (depleted, rest, recovered, log)
+}
+fn rest_specimen(step: RestTailStep, values: &(Value, Value, Value, Value)) -> Value {
+    match step {
+        RestTailStep::Depleted => values.0.clone(),
+        RestTailStep::FocusRest => values.1.clone(),
+        RestTailStep::LogFocus
+        | RestTailStep::BottomPng
+        | RestTailStep::HomePng
+        | RestTailStep::EndPng => values.3.clone(),
+        RestTailStep::Clock(_) | RestTailStep::Enter => Value::Null,
+        _ => values.2.clone(),
+    }
+}
+#[test]
+fn caster_review_rest_tail_missing_actual_input_and_populated_reader_is_red() {
+    let values = rest_tail_values();
+    let mut steps = Vec::new();
+    let mut trace = Vec::new();
+    prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+        steps.push(step);
+        Ok(rest_specimen(step, &values))
+    })
+    .unwrap();
+    assert_eq!(
+        steps.iter().filter(|s| **s == RestTailStep::Enter).count(),
+        1,
+        "old journey never executes Rest; no fake coverage"
+    );
+    assert_eq!(steps.first(), Some(&RestTailStep::Clock(false)));
+    assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+    for key in [
+        RestTailStep::RecoveredPng,
+        RestTailStep::BottomPng,
+        RestTailStep::HomePng,
+        RestTailStep::EndPng,
+    ] {
+        assert_eq!(steps.iter().filter(|s| **s == key).count(), 1);
+    }
+    let pause = steps
+        .iter()
+        .position(|s| *s == RestTailStep::Clock(true))
+        .unwrap();
+    assert!(
+        steps
+            .iter()
+            .position(|s| *s == RestTailStep::Reply)
+            .unwrap()
+            < pause
+    );
+    assert!(
+        steps
+            .iter()
+            .position(|s| *s == RestTailStep::FocusCast)
+            .unwrap()
+            < pause
+    );
+    assert_eq!(
+        values.0["palette"]["effects"]["owner_checkpoint"],
+        values.2["palette"]["effects"]["owner_checkpoint"],
+        "effect application identity is NOT an action ordinal"
+    );
+    assert_eq!(
+        values.2["save"]["current_mana"], 0,
+        "persisted safe checkpoint is NOT the live mana pool"
+    );
+}
+
+#[test]
+fn caster_review_rest_tail_transient_and_coalesced_both_preserve_real_checkpoint_semantics() {
+    for phone in [true, false] {
+        for transient in [true, false] {
+            let mut values = rest_tail_values();
+            if !phone {
+                for v in [&mut values.0, &mut values.1, &mut values.2, &mut values.3] {
+                    v["palette"]["button_count"] = json!(11);
+                    v["palette"]["fits"] = json!(true);
+                }
+            }
+            let mut paused = true; // actual preceding prefix will already be false
+            let mut inputs = 0;
+            let mut trace = Vec::new();
+            prove_rest_tail(&mut trace, phone, 390., 844., |step, trace| {
+                match step {
+                    RestTailStep::Clock(value) => paused = value,
+                    RestTailStep::Enter => { assert!(!paused); inputs += 1; }
+                    RestTailStep::Reply => {
+                        assert!(!paused);
+                        if transient {
+                            let mut active = values.2.clone();
+                            active["palette"]["effects"]["turn"] = json!(ENEMY);
+                            active["palette"]["effects"]["presentation_busy"] = json!(true);
+                            trace.push(json!({"phase":"UNIT synthetic transient NOT browser","observation":active}));
+                        }
+                    }
+                    RestTailStep::Baseline | RestTailStep::RecoveredPng | RestTailStep::LogFocus | RestTailStep::BottomPng | RestTailStep::HomePng | RestTailStep::EndPng => assert!(paused),
+                    _ => assert!(!paused),
+                }
+                Ok(rest_specimen(step, &values))
+            }).unwrap();
+            assert_eq!(inputs, 1);
+            assert!(!paused);
+            let reply = trace
+                .iter()
+                .find(|r| r["phase"] == "rest-natural-reply-settled-before-validation")
+                .unwrap();
+            assert_eq!(reply["transient_enemy_or_busy_observed"], transient);
+            assert!(
+                trace
+                    .iter()
+                    .any(|r| r["phase"] == "rest-reader-tail-protocol-complete")
+            );
+        }
+    }
+}
+
+#[test]
+fn caster_review_rest_tail_wrong_or_missing_evidence_fatal_before_any_healed_sample() {
+    // Unit corruption matrix, NOT actual browser negative execution.
+    let bad = vec![
+        (RestTailStep::Depleted, "/save/current_mana", json!(5)),
+        (
+            RestTailStep::Depleted,
+            "/palette/focus/focused_is_disabled",
+            json!(false),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/focus/focused_id",
+            json!(CAST),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/focus/focused_is_disabled",
+            json!(true),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/focus/focused_is_category",
+            json!(true),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/phone/visible_category_count",
+            json!(5),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/phone/open_action_ids",
+            json!(["rest", CAST]),
+        ),
+        (
+            RestTailStep::FocusRest,
+            "/palette/phone/min_target_size",
+            json!(0),
+        ),
+        (RestTailStep::FocusRest, "/motion/player_x", Value::Null),
+        (RestTailStep::FocusRest, "/save/current_mana", json!(10)),
+        (RestTailStep::Reply, "/screen", json!("FightResult")),
+        (
+            RestTailStep::Reply,
+            "/palette/effects/presentation_busy",
+            json!(true),
+        ),
+        (RestTailStep::Reply, "/palette/effects/turn", json!(ENEMY)),
+        (
+            RestTailStep::Reply,
+            "/palette/effects/owner_checkpoint",
+            Value::Null,
+        ),
+        (RestTailStep::Reply, "/motion/camera_x", Value::Null),
+        (
+            RestTailStep::FocusCast,
+            "/palette/focus/focused_is_disabled",
+            json!(true),
+        ),
+        (
+            RestTailStep::FocusCast,
+            "/palette/focus/focused_reason_text",
+            json!("Mana insuficientă"),
+        ),
+        (RestTailStep::FocusCast, "/palette/button_count", json!(2)),
+        (
+            RestTailStep::Baseline,
+            "/palette/effects/presentation_busy",
+            json!(true),
+        ),
+        (
+            RestTailStep::RecoveredPng,
+            "/palette/effects/owner_checkpoint",
+            json!("wrong effect owner"),
+        ),
+        (RestTailStep::RecoveredPng, "/save/current_mana", json!(10)),
+        (RestTailStep::LogFocus, "/a11y/focused_entity", Value::Null),
+        (
+            RestTailStep::LogFocus,
+            "/a11y/focus_marker_visible",
+            json!(false),
+        ),
+        (
+            RestTailStep::LogFocus,
+            "/a11y/focused_label",
+            json!("fabricated Log label"),
+        ),
+        (RestTailStep::LogFocus, "/a11y/focused_rect/x", json!(999)),
+        (
+            RestTailStep::LogFocus,
+            "/palette/focus",
+            json!({"focused_id":CAST}),
+        ),
+        (
+            RestTailStep::LogFocus,
+            "/palette/effects/layout/logs",
+            json!([]),
+        ),
+        (
+            RestTailStep::BottomPng,
+            "/palette/effects/layout/logs",
+            json!([{"x":0,"y":0,"width":10,"height":10},{"x":0,"y":0,"width":10,"height":10}]),
+        ),
+        (
+            RestTailStep::HomePng,
+            "/palette/effects/rng_word_pos",
+            json!("wrong RNG"),
+        ),
+        (RestTailStep::HomePng, "/motion/player_staged_x", json!(-1)),
+        (RestTailStep::EndPng, "/palette/effects/turn", json!(ENEMY)),
+        (RestTailStep::EndPng, "/motion/parallax/0/x", Value::Null),
+    ];
+    for (bad_step, path, replacement) in bad {
+        let values = rest_tail_values();
+        let mut steps = Vec::new();
+        let mut trace = Vec::new();
+        let result = prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+            steps.push(step);
+            let mut v = rest_specimen(step, &values);
+            if step == bad_step {
+                *v.pointer_mut(path).expect(path) = replacement.clone();
+            }
+            Ok(v)
+        });
+        assert!(result.is_err(), "must reject {bad_step:?} {path}");
+        assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+        assert_eq!(
+            steps.iter().filter(|s| **s == bad_step).count(),
+            1,
+            "no later healed sample"
+        );
+        assert!(trace.iter().any(|r| r["phase"] == "rest-reader-tail-fatal"));
+        assert!(
+            trace
+                .iter()
+                .any(|r| r["observation"].pointer(path) == Some(&replacement)),
+            "offending observation retained before gate: {path}"
+        );
+    }
+}
+
+#[test]
+fn caster_review_rest_tail_transport_and_false_ack_errors_always_fail_with_cleanup() {
+    for bad_step in [
+        RestTailStep::Clock(false),
+        RestTailStep::Clock(true),
+        RestTailStep::Enter,
+        RestTailStep::Reply,
+        RestTailStep::HomePng,
+    ] {
+        let values = rest_tail_values();
+        let mut steps = Vec::new();
+        let mut trace = Vec::new();
+        let result = prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+            steps.push(step);
+            if step == bad_step {
+                return Err("UNIT injected transport/ACK error".into());
+            }
+            Ok(rest_specimen(step, &values))
+        });
+        assert!(result.is_err());
+        assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+        assert!(trace.iter().any(|r| r["phase"] == "rest-reader-tail-fatal"));
+    }
+    let values = rest_tail_values();
+    let mut false_acks = 0;
+    let mut trace = Vec::new();
+    let result = prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+        if step == RestTailStep::Clock(false) {
+            false_acks += 1;
+            if false_acks == 2 {
+                return Err("UNIT cleanup false ACK failed after successful capture".into());
+            }
+        }
+        Ok(rest_specimen(step, &values))
+    });
+    assert!(result.is_err());
+    assert_eq!(false_acks, 2);
+    assert!(
+        trace
+            .iter()
+            .any(|r| r["failed_step"] == "Clock(false) cleanup")
+    );
+}
