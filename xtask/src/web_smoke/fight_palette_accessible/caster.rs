@@ -701,6 +701,112 @@ fn rest_affordable(
     }
     Ok(())
 }
+/// Rest-specific desktop geometry. `fits`/layout.palette are the RAW union
+/// of ALL actions, not the clipped scroll viewport. Never normalize those
+/// diagnostics or demand simultaneous visibility of unfocused scroll content.
+/// The producer exposes no desktop CalculatedClip/viewport: actual PNG plus
+/// unchanged native clip/reveal tests remain separate required evidence.
+fn rest_desktop_focused(value: &Value, width: f64, height: f64) -> Result<(), String> {
+    let palette = &value["palette"];
+    let focus = &palette["focus"];
+    let a11y = &value["a11y"];
+    let layout = &palette["effects"]["layout"];
+    if palette["button_count"] != 11
+        || !palette["fits"].is_boolean()
+        || !palette.get("phone").is_some_and(Value::is_null)
+        || layout["mobile"] != false
+        || focus["focused_id"] != "rest"
+        || focus["focused_is_category"] != false
+        || focus["focused_is_disabled"] != false
+        || focus["focus_marker_visible"] != true
+        || a11y["focus_marker_visible"] != true
+        || !a11y["focused_entity"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(format!(
+            "desktop Rest membership/real focus/markers missing: {value}"
+        ));
+    }
+    let window = box_rect(&layout["window"])?;
+    let stage = box_rect(&layout["stage"])?;
+    box_rect(&layout["palette"])?; // RAW union diagnostic, NOT containment.
+    let focused = box_rect(&a11y["focused_rect"])?;
+    if window != [0., 0., width, height]
+        || !contains_rect(window, stage)
+        || focused[2] < 44.
+        || focused[3] < 44.
+        || !contains_rect(window, focused)
+        || !contains_rect(stage, focused)
+    {
+        return Err(format!(
+            "desktop focused Rest must be full44px inside ACTUAL stage/window: {value}"
+        ));
+    }
+    let targets = a11y["targets"]
+        .as_array()
+        .filter(|v| v.len() == 12)
+        .ok_or("desktop requires pause plus11 actual raw focus targets")?;
+    let mut actual = Vec::new();
+    for target in targets {
+        let rect = box_rect(target)?;
+        if rect[2] < 44. || rect[3] < 44. || actual.contains(&rect) {
+            return Err(format!(
+                "missing/small/duplicate raw desktop focus target: {target}"
+            ));
+        }
+        // Unfocused targets may be intentionally outside the clipped viewport
+        // and even the stage/window. Membership is NOT simultaneous painting.
+        actual.push(rect);
+    }
+    if actual.iter().filter(|rect| **rect == focused).count() != 1 {
+        return Err("focused Rest must uniquely match one actual raw target".into());
+    }
+    let panels = layout["panels"]
+        .as_array()
+        .filter(|v| v.len() == 2)
+        .ok_or("missing actual two status panels")?;
+    if panels.iter().filter(|v| v["side"] == "Player").count() != 1
+        || panels.iter().filter(|v| v["side"] == "Enemy").count() != 1
+    {
+        return Err("ambiguous actual status panel sides".into());
+    }
+    let mut obstacles = Vec::new();
+    for panel in panels {
+        let rect = box_rect(&panel["rect"])?;
+        if obstacles.contains(&rect) {
+            return Err("duplicate actual status panel rectangle".into());
+        }
+        obstacles.push(rect);
+    }
+    for key in ["fighters", "logs"] {
+        let values = layout[key]
+            .as_array()
+            .filter(|v| {
+                if key == "fighters" {
+                    v.len() == 2
+                } else {
+                    !v.is_empty()
+                }
+            })
+            .ok_or_else(|| format!("missing/ambiguous actual {key}"))?;
+        let mut group = Vec::new();
+        for value in values {
+            let rect = box_rect(value)?;
+            if group.contains(&rect) {
+                return Err(format!("duplicate actual {key} obstacle"));
+            }
+            group.push(rect);
+            obstacles.push(rect);
+        }
+    }
+    if obstacles.iter().any(|rect| overlaps_rect(focused, *rect)) {
+        return Err(format!(
+            "focused Rest overlaps actual status/fighter/log obstacle: {value}"
+        ));
+    }
+    Ok(())
+}
 fn rest_log_focused(value: &Value) -> Result<bool, String> {
     let logs = value["palette"]["effects"]["layout"]["logs"]
         .as_array()
@@ -760,7 +866,6 @@ fn prove_rest_tail(
         if palette["focus"]["focused_id"] != "rest"
             || palette["focus"]["focused_is_category"] != false
             || palette["focus"]["focused_is_disabled"] != false
-            || (!phone && (palette["button_count"] != 11 || palette["fits"] != true))
             || (phone
                 && (palette["phone"]["visible_category_count"] != 6
                     || palette["button_count"] != 1
@@ -774,6 +879,10 @@ fn prove_rest_tail(
             return Err(format!(
                 "ONE ordinary Rest must be real focused enabled action with caster membership: {focused}"
             ));
+        }
+        if !phone {
+            trace.push(json!({"phase":"rest-desktop-focused-geometry-before-validation","observation":focused,"raw_all_content_fits":palette["fits"],"raw_all_content_union":palette["effects"]["layout"]["palette"],"scope":"RAW focused-target stage/window/obstacle proof; NOT a published clip/viewport measurement"}));
+            rest_desktop_focused(&focused, width, height)?;
         }
         phase = RestTailStep::Enter;
         let input_record = trace.len();

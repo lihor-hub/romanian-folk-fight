@@ -662,17 +662,16 @@ fn caster_review_rest_tail_missing_actual_input_and_populated_reader_is_red() {
 fn caster_review_rest_tail_transient_and_coalesced_both_preserve_real_checkpoint_semantics() {
     for phone in [true, false] {
         for transient in [true, false] {
-            let mut values = rest_tail_values();
-            if !phone {
-                for v in [&mut values.0, &mut values.1, &mut values.2, &mut values.3] {
-                    v["palette"]["button_count"] = json!(11);
-                    v["palette"]["fits"] = json!(true);
-                }
-            }
+            let values = if phone {
+                rest_tail_values()
+            } else {
+                rest_desktop_values()
+            };
+            let (width, height) = if phone { (390., 844.) } else { (1280., 800.) };
             let mut paused = true; // actual preceding prefix will already be false
             let mut inputs = 0;
             let mut trace = Vec::new();
-            prove_rest_tail(&mut trace, phone, 390., 844., |step, trace| {
+            prove_rest_tail(&mut trace, phone, width, height, |step, trace| {
                 match step {
                     RestTailStep::Clock(value) => paused = value,
                     RestTailStep::Enter => { assert!(!paused); inputs += 1; }
@@ -890,4 +889,139 @@ fn caster_review_rest_tail_transport_and_false_ack_errors_always_fail_with_clean
             .iter()
             .any(|r| r["failed_step"] == "Clock(false) cleanup")
     );
+}
+
+// Synthetic protocol envelope with geometry copied from original a9c0123
+// FocusRest failure. Raw UNION bottom816 is NOT a measured scroll viewport.
+fn rest_desktop_actual_shape() -> Value {
+    let (_, mut v) = depleted_actual_pair();
+    v["palette"]["fits"] = json!(false);
+    v["palette"]["focus"]["focused_id"] = json!("rest");
+    v["palette"]["focus"]["focused_is_disabled"] = json!(false);
+    v["palette"]["focus"]["focused_reason_text"] = json!("+20 stamina · +10 mana");
+    v["palette"]["effects"]["layout"]["palette"]["y"] = json!(202);
+    v["palette"]["effects"]["layout"]["logs"][0]["height"] = json!(66);
+    v["a11y"]["focused_entity"] = json!("539v0");
+    v["a11y"]["focused_rect"]["y"] = json!(636);
+    for target in v["a11y"]["targets"].as_array_mut().unwrap() {
+        if target["width"] == 152 {
+            target["y"] = json!(target["y"].as_f64().unwrap() + 56.);
+        }
+    }
+    v
+}
+fn rest_desktop_values() -> (Value, Value, Value, Value) {
+    let (_, depleted) = depleted_actual_pair();
+    let rest = rest_desktop_actual_shape();
+    let mut recovered = depleted.clone();
+    recovered["palette"]["focus"]["focused_is_disabled"] = json!(false);
+    recovered["palette"]["focus"]["focused_reason_text"] = json!("-5 mana");
+    recovered["palette"]["effects"]["rng_word_pos"] = json!("999");
+    (depleted, rest, recovered.clone(), recovered)
+}
+#[test]
+fn caster_review_rest_focus_raw_union_false_is_not_viewport_overflow() {
+    let values = rest_desktop_values();
+    assert_eq!(values.1["palette"]["fits"], false);
+    assert_eq!(
+        values.1["palette"]["effects"]["layout"]["palette"]["y"],
+        202
+    );
+    let mut trace = Vec::new();
+    prove_rest_tail(&mut trace, false, 1280., 800., |step, _| {
+        Ok(rest_specimen(step, &values))
+    }).expect("original actual-shape Rest is fully visible; all-content fitsfalse is intended scroller behavior, not a viewport test");
+    assert_eq!(
+        values.1["palette"]["fits"], false,
+        "never normalize actual raw diagnostics"
+    );
+}
+
+#[test]
+fn caster_review_rest_focus_strict_actual_target_not_all_unfocused_scroll_content() {
+    let good = rest_desktop_actual_shape();
+    rest_desktop_focused(&good, 1280., 800.).unwrap();
+    let bad = vec![
+        ("/palette/button_count", json!(10)),
+        ("/palette/fits", Value::Null),
+        ("/palette/phone", json!({"garbage":true})),
+        ("/palette/effects/layout/mobile", json!(true)),
+        ("/palette/focus/focused_id", json!(CAST)),
+        ("/palette/focus/focused_is_category", json!(true)),
+        ("/palette/focus/focused_is_disabled", json!(true)),
+        ("/palette/focus/focus_marker_visible", json!(false)),
+        ("/a11y/focus_marker_visible", json!(false)),
+        ("/a11y/focused_entity", Value::Null),
+        ("/a11y/focused_entity", json!("")),
+        ("/a11y/focused_rect", Value::Null),
+        ("/a11y/focused_rect/width", json!(43)),
+        ("/a11y/focused_rect/height", json!(43)),
+        ("/a11y/focused_rect/x", json!(1250)),
+        ("/a11y/focused_rect/x", json!(0)),
+        ("/a11y/focused_rect/y", json!(772)),
+        ("/a11y/focused_rect/y", Value::Null),
+        ("/a11y/targets", Value::Null),
+        ("/a11y/targets/0/width", json!(0)),
+        ("/a11y/targets/0/x", Value::Null),
+        ("/palette/effects/layout/window/height", json!(799)),
+        ("/palette/effects/layout/window/x", json!(1)),
+        ("/palette/effects/layout/stage/height", json!(0)),
+        ("/palette/effects/layout/stage/x", json!(-1)),
+        ("/palette/effects/layout/stage/width", Value::Null),
+        ("/palette/effects/layout/palette/height", json!(0)),
+        ("/palette/effects/layout/panels", json!([])),
+        ("/palette/effects/layout/panels/0/side", json!("Player")),
+        ("/palette/effects/layout/panels/0/rect/height", Value::Null),
+        (
+            "/palette/effects/layout/panels/0/rect",
+            good["a11y"]["focused_rect"].clone(),
+        ),
+        ("/palette/effects/layout/fighters", json!([])),
+        (
+            "/palette/effects/layout/fighters/0",
+            good["a11y"]["focused_rect"].clone(),
+        ),
+        ("/palette/effects/layout/logs", json!([])),
+        (
+            "/palette/effects/layout/logs/0",
+            good["a11y"]["focused_rect"].clone(),
+        ),
+        ("/palette/effects/layout/logs/0/width", json!(-1)),
+    ];
+    for (path, replacement) in bad {
+        let mut v = good.clone();
+        *v.pointer_mut(path).expect(path) = replacement;
+        assert!(
+            rest_desktop_focused(&v, 1280., 800.).is_err(),
+            "must reject {path}"
+        );
+    }
+    let mut duplicate_panels = good.clone();
+    duplicate_panels["palette"]["effects"]["layout"]["panels"][1]["rect"] =
+        duplicate_panels["palette"]["effects"]["layout"]["panels"][0]["rect"].clone();
+    assert!(rest_desktop_focused(&duplicate_panels, 1280., 800.).is_err());
+    let mut missing_cast = good.clone();
+    missing_cast["a11y"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(rest_desktop_focused(&missing_cast, 1280., 800.).is_err());
+    let mut duplicate = good.clone();
+    duplicate["a11y"]["targets"][11] = duplicate["a11y"]["targets"][10].clone();
+    assert!(rest_desktop_focused(&duplicate, 1280., 800.).is_err());
+    let mut absent_match = good.clone();
+    absent_match["a11y"]["focused_rect"]["y"] = json!(635);
+    assert!(rest_desktop_focused(&absent_match, 1280., 800.).is_err());
+    for group in ["fighters", "logs"] {
+        let mut duplicate = good.clone();
+        let rect = duplicate["palette"]["effects"]["layout"][group][0].clone();
+        duplicate["palette"]["effects"]["layout"][group] = json!([rect, rect]);
+        assert!(rest_desktop_focused(&duplicate, 1280., 800.).is_err());
+    }
+    // Other raw targets outside stage/window are legitimate unfocused scroll
+    // content. No fabricated viewport or fake 'all targets visible' inference.
+    let mut offscreen_cast = good.clone();
+    offscreen_cast["a11y"]["targets"][11]["y"] = json!(900);
+    rest_desktop_focused(&offscreen_cast, 1280., 800.).unwrap();
+    assert_eq!(offscreen_cast["palette"]["fits"], false);
 }
