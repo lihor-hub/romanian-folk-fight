@@ -843,6 +843,182 @@ fn rest_readonly(
     }
     Ok(())
 }
+/// THIS journey's nonboss Vârcolac/active legacy Rested narration only.
+/// Boss-intro hold skips narration; RNG advancement is NOT a universal ACK.
+fn rest_causal_scope(value: &Value) -> Result<(), String> {
+    let save = &value["save"];
+    if save["lap"] != 1
+        || save["ladder_progress"] != 2
+        || !save.get("seeded_opponent").is_some_and(Value::is_null)
+        || !value["motion"]
+            .get("generated_opponent")
+            .is_some_and(Value::is_null)
+    {
+        return Err("Rest RNG witness outside audited nonboss first-lap progress2/nonseeded scope; no guessed narration ACK".into());
+    }
+    Ok(())
+}
+fn rest_word(value: &Value) -> Result<u128, String> {
+    value["palette"]["effects"]["rng_word_pos"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("malformed actual Rest RNG word-position counter: {value}"))
+}
+/// Live validation permits ordinary Enemy/busy progress, NEVER invalid context,
+/// lost required focus, malformed evidence, nonfinite geometry or a changed save.
+fn rest_live(
+    value: &Value,
+    save: &Value,
+    expected: &str,
+    phone: bool,
+    width: f64,
+    height: f64,
+) -> Result<u128, String> {
+    unchanged_motion(value, value)?;
+    rest_causal_scope(value)?;
+    let palette = &value["palette"];
+    let effects = &palette["effects"];
+    let focus = &palette["focus"];
+    let ax = &value["a11y"];
+    if value["screen"] != "Fight"
+        || &value["save"] != save
+        || ![json!(PLAYER), json!(ENEMY)].contains(&effects["turn"])
+        || !effects["presentation_busy"].is_boolean()
+        || !effects["owner_checkpoint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        || !effects["next_roll"].as_u64().is_some_and(|n| n < 100)
+        || !palette["fits"].is_boolean()
+        || palette["button_count"] != if phone { 1 } else { 11 }
+        || focus["focused_id"] != expected
+        || focus["focused_is_category"] != false
+        || !focus["focused_is_disabled"].is_boolean()
+        || !focus
+            .get("focused_reason_text")
+            .is_some_and(|v| v.is_null() || v.is_string())
+        || focus["focus_marker_visible"] != true
+        || ax["focus_marker_visible"] != true
+        || !ax["focused_entity"].as_str().is_some_and(|s| !s.is_empty())
+    {
+        return Err(format!(
+            "invalid live Rest context/schema/required focus: {value}"
+        ));
+    }
+    if expected == "rest" || effects["presentation_busy"] == true || effects["turn"] == ENEMY {
+        // READY Rest must not release focus through an unknown disabled reason.
+        // Known waiting captions may lag publication by one Update; enabled
+        // actual cost labels/null are not disabled reasons or an input ACK.
+        if focus["focused_is_disabled"] == true
+            && !matches!(
+                focus["focused_reason_text"].as_str(),
+                Some("Se așteaptă finalizarea acțiunii precedente." | "Nu e rândul tău.")
+            )
+        {
+            return Err(format!("unexpected live Rest disable reason: {value}"));
+        }
+    }
+    let layout = &effects["layout"];
+    if layout["mobile"] != phone
+        || (!phone && !palette.get("phone").is_some_and(Value::is_null))
+        || (phone
+            && (palette["phone"]["visible_category_count"] != 6
+                || palette["phone"]["open_category"]
+                    != if expected == CAST {
+                        "spells"
+                    } else {
+                        "utility"
+                    }
+                || palette["phone"]["open_action_ids"] != json!([expected])
+                || palette["phone"]["fits_in_window"] != true
+                || !palette["phone"]["min_target_size"]
+                    .as_f64()
+                    .is_some_and(|n| n.is_finite() && n >= 44.)))
+    {
+        return Err(format!(
+            "invalid live Rest viewport/category schema: {value}"
+        ));
+    }
+    let window = box_rect(&layout["window"])?;
+    let stage = box_rect(&layout["stage"])?;
+    let rect = box_rect(&ax["focused_rect"])?;
+    box_rect(&layout["palette"])?; // raw union, NOT viewport containment
+    if window != [0., 0., width, height]
+        || !contains_rect(window, stage)
+        || rect[2] < 44.
+        || rect[3] < 44.
+        || !contains_rect(window, rect)
+        || (!phone && !contains_rect(stage, rect))
+    {
+        return Err(format!(
+            "invalid live Rest focused target geometry: {value}"
+        ));
+    }
+    let targets = ax["targets"]
+        .as_array()
+        .ok_or("missing actual live focus targets")?;
+    let mut actual = Vec::new();
+    for target in targets {
+        let r = box_rect(target)?;
+        if r[2] < 44. || r[3] < 44. || actual.contains(&r) {
+            return Err("invalid/duplicate live raw target".into());
+        }
+        actual.push(r);
+    }
+    if actual.iter().filter(|r| **r == rect).count() != 1 {
+        return Err("live focused rect not unique actual target".into());
+    }
+    let panels = layout["panels"]
+        .as_array()
+        .filter(|p| p.len() == 2)
+        .ok_or("missing live status panels")?;
+    if panels.iter().filter(|p| p["side"] == "Player").count() != 1
+        || panels.iter().filter(|p| p["side"] == "Enemy").count() != 1
+    {
+        return Err("wrong live status panel identities".into());
+    }
+    let mut obstacles = Vec::new();
+    for panel in panels {
+        obstacles.push(box_rect(&panel["rect"])?);
+    }
+    if obstacles[0] == obstacles[1] {
+        return Err("duplicate live panels".into());
+    }
+    for key in ["fighters", "logs"] {
+        let rows = layout[key]
+            .as_array()
+            .filter(|r| !r.is_empty() && (key != "fighters" || r.len() == 2))
+            .ok_or("missing live fighter/log geometry")?;
+        let mut group = Vec::new();
+        for row in rows {
+            let r = box_rect(row)?;
+            if group.contains(&r) {
+                return Err("duplicate live fighter/log geometry".into());
+            }
+            group.push(r);
+            obstacles.push(r);
+        }
+    }
+    if obstacles.iter().any(|r| overlaps_rect(rect, *r)) {
+        return Err("live focus overlaps status/fighter/log".into());
+    }
+    rest_word(value)
+}
+fn rest_live_budget(
+    start: Instant,
+    polls: usize,
+    trace: &mut Vec<Value>,
+    phase: &str,
+) -> Result<(), String> {
+    let elapsed = start.elapsed();
+    trace.push(json!({"phase":"rest-live-budget","at":phase,"natural_polls":polls,"elapsed_seconds":elapsed.as_secs_f64(),"max_natural_polls":1200,"max_elapsed_seconds":30}));
+    if elapsed > Duration::from_secs(30) || polls > 1200 {
+        return Err(
+            "ONE Rest lifecycle exhausted original1200poll/30s budget; no reset/grace/retry".into(),
+        );
+    }
+    Ok(())
+}
 fn prove_rest_tail(
     trace: &mut Vec<Value>,
     phone: bool,
@@ -884,29 +1060,72 @@ fn prove_rest_tail(
             trace.push(json!({"phase":"rest-desktop-focused-geometry-before-validation","observation":focused,"raw_all_content_fits":palette["fits"],"raw_all_content_union":palette["effects"]["layout"]["palette"],"scope":"RAW focused-target stage/window/obstacle proof; NOT a published clip/viewport measurement"}));
             rest_desktop_focused(&focused, width, height)?;
         }
+        rest_causal_scope(&focused)?;
+        let before_word = rest_word(&focused)?;
+        let live_start = Instant::now(); // ONE deadline BEFORE the ONE input.
         phase = RestTailStep::Enter;
         let input_record = trace.len();
         trace.push(json!({"phase":"rest-real-Enter-input-attempt","action":"rest","focused_before":focused,"transport_returned":false}));
         step(phase, trace)?; // Exactly ONE activation, NEVER retry.
         trace[input_record]["transport_returned"] = json!(true);
-        phase = RestTailStep::Reply;
-        let reply_start = trace.len();
-        let settled = step(phase, trace)?;
-        let transient = trace[reply_start..].iter().any(|r| {
-            let effects = &r["observation"]["palette"]["effects"];
-            effects["presentation_busy"] == true || effects["turn"] == ENEMY
-        });
-        trace.push(json!({"phase":"rest-natural-reply-settled-before-validation","observation":settled,"transient_enemy_or_busy_observed":transient,"coalescence_allowed":true,"effect_checkpoint_is_NOT_action_ordinal":true}));
-        // A legitimate coalesced ready observation is allowed. Positive evidence
-        // is the UNION of one input, affordable Cast and actual mana/log PNGs.
-        // Rested/AI/narration may draw RNG; no across-action inertness assertion.
-        rest_ready(&settled, save)?;
-        phase = RestTailStep::FocusCast;
-        let affordable = step(phase, trace)?;
-        trace.push(
-            json!({"phase":"rest-affordable-Cast-before-validation","observation":affordable}),
-        );
-        rest_affordable(&affordable, save, phone, width, height)?;
+        let mut witnessed = false;
+        let mut transient = false;
+        let mut cast_focused = false;
+        let mut last_word = before_word;
+        let mut completed = None;
+        for polls in 1..=1200 {
+            phase = RestTailStep::Reply;
+            rest_live_budget(live_start, polls - 1, trace, "before-poll")?;
+            let mut value = step(phase, trace)?; // ONE raw real RAF, not bare live_boundary.
+            trace.push(json!({"phase":"rest-live-before-validation","poll":polls,"state":if cast_focused {"Cast-live-completion"} else if witnessed {"AcceptedInFlight"} else {"Pending"},"observation":value}));
+            rest_live_budget(live_start, polls, trace, "after-poll")?;
+            let expected = if cast_focused { CAST } else { "rest" };
+            let word = rest_live(&value, save, expected, phone, width, height)?;
+            if word < last_word {
+                return Err("Rest RNG moved backward/reseeded during single live lifecycle".into());
+            }
+            last_word = word;
+            let active = value["palette"]["effects"]["turn"] == ENEMY
+                || value["palette"]["effects"]["presentation_busy"] == true;
+            transient |= active;
+            if !witnessed && (active || word > before_word) {
+                witnessed = true;
+                trace.push(json!({"phase":"rest-FIRST-positive-causal-witness","poll":polls,"source":if active {"observed-Enemy-or-busy"} else {"audited-nonboss-legacy-RNG-advance"},"observation":value,"scope":"progress ONLY, not mana/reply/completion/action ordinal"}));
+            }
+            if !witnessed || active {
+                continue;
+            }
+            rest_ready(&value, save)?;
+            if !cast_focused {
+                phase = RestTailStep::FocusCast;
+                rest_live_budget(live_start, polls, trace, "before-focus-Cast-ONCE")?;
+                value = step(phase, trace)?;
+                trace.push(
+                    json!({"phase":"rest-Cast-focus-ONCE-before-validation","observation":value}),
+                );
+                rest_live_budget(live_start, polls, trace, "after-focus-Cast-ONCE")?;
+                let word = rest_live(&value, save, CAST, phone, width, height)?;
+                if word < last_word {
+                    return Err("Rest RNG moved backward/reseeded while focusing Cast".into());
+                }
+                last_word = word;
+                cast_focused = true;
+                let active = value["palette"]["effects"]["turn"] == ENEMY
+                    || value["palette"]["effects"]["presentation_busy"] == true;
+                transient |= active;
+                if active {
+                    continue;
+                } // ordinary live progress in SAME budget, no second focus/input
+            }
+            trace.push(json!({"phase":"rest-natural-reply-settled-before-validation","observation":value,"transient_enemy_or_busy_observed":transient,"coalescence_allowed":true,"effect_checkpoint_is_NOT_action_ordinal":true}));
+            trace.push(
+                json!({"phase":"rest-affordable-Cast-before-validation","observation":value}),
+            );
+            rest_affordable(&value, save, phone, width, height)?;
+            completed = Some(value);
+            break;
+        }
+        completed.ok_or("ONE Rest lifecycle exhausted1200 natural polls without witnessed completed affordable Cast; no retry/grace")?;
         phase = RestTailStep::Clock(true);
         step(phase, trace)?; // Only AFTER actual reply has returned ready.
         phase = RestTailStep::Baseline;
@@ -982,7 +1201,7 @@ fn rest_reader_tail(
                     checkpoint.press_key("Enter")?;
                     return Ok(Value::Null);
                 }
-                RestTailStep::Reply => return live_boundary(checkpoint, trace),
+                RestTailStep::Reply => checkpoint.wait_for_frame()?,
                 RestTailStep::FocusCast => {
                     action(checkpoint, CAST, "spells", phone)?;
                 }

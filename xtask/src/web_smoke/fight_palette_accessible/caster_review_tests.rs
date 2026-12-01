@@ -569,6 +569,550 @@ fn caster_review_actual_capability_exact_locked_configuration_only_never_empty_t
     );
 }
 
+// Actual f4 published stale READY(word5/log66) -> BUSY(word8/log174).
+// Enclosing unit envelope and later READY continuation are SYNTHETIC, not browser proof.
+#[test]
+fn caster_review_rest_causal_actual_stale_ready_must_not_release_queued_focus() {
+    for phone in [false, true] {
+        let mut values = if phone {
+            rest_tail_values()
+        } else {
+            rest_desktop_values()
+        };
+        values.1["palette"]["effects"]["rng_word_pos"] = json!("5");
+        values.1["palette"]["effects"]["next_roll"] = json!(11);
+        values.1["palette"]["effects"]["layout"]["logs"][0]["height"] = json!(66);
+        let mut polls = 0;
+        let mut inputs = 0;
+        let mut focuses = 0;
+        let mut trace = Vec::new();
+        let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+        let result = prove_rest_tail(&mut trace, phone, w, h, |step, _| {
+            match step {
+                RestTailStep::Enter => inputs += 1,
+                RestTailStep::Reply => {
+                    polls += 1;
+                    let mut v = values.1.clone();
+                    if polls >= 2 {
+                        v["palette"]["effects"]["rng_word_pos"] = json!("8");
+                        v["palette"]["effects"]["next_roll"] = json!(86);
+                        v["palette"]["effects"]["layout"]["logs"][0]["height"] = json!(174);
+                    }
+                    if polls == 2 {
+                        v["palette"]["effects"]["presentation_busy"] = json!(true);
+                        v["palette"]["focus"]["focused_is_disabled"] = json!(true);
+                        v["palette"]["focus"]["focused_reason_text"] =
+                            json!("Se așteaptă finalizarea acțiunii precedente.");
+                    }
+                    return Ok(v);
+                }
+                RestTailStep::FocusCast => {
+                    focuses += 1;
+                    if polls < 3 {
+                        return Err(
+                            "UNIT premature Cast focus while queued Rest not positively completed"
+                                .into(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            Ok(rest_specimen(step, &values))
+        });
+        assert!(
+            result.is_ok(),
+            "actual stale READY must remain pending: {result:?}"
+        );
+        assert_eq!((inputs, focuses, polls), (1, 1, 3));
+    }
+}
+
+#[test]
+fn caster_review_rest_causal_unchanged_pending_and_next_preview_never_witness_or_refocus() {
+    for phone in [false, true] {
+        let values = if phone {
+            rest_tail_values()
+        } else {
+            rest_desktop_values()
+        };
+        let mut polls = 0;
+        let mut inputs = 0;
+        let mut focuses = 0;
+        let mut trace = Vec::new();
+        let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+        let result = prove_rest_tail(&mut trace, phone, w, h, |step, _| {
+            match step {
+                RestTailStep::Enter => inputs += 1,
+                RestTailStep::FocusCast => focuses += 1,
+                RestTailStep::Clock(true) => panic!("never pause an unconsumed/pending input"),
+                RestTailStep::Reply => {
+                    polls += 1;
+                    let mut v = values.1.clone();
+                    // Preview inequality is NOT the actual word-position witness.
+                    v["palette"]["effects"]["next_roll"] = json!(polls % 100);
+                    return Ok(v);
+                }
+                _ => {}
+            }
+            Ok(rest_specimen(step, &values))
+        });
+        assert!(result.unwrap_err().contains("1200"));
+        assert_eq!((inputs, focuses, polls), (1, 0, 1200));
+        assert!(
+            !trace
+                .iter()
+                .any(|r| r["phase"] == "rest-FIRST-positive-causal-witness")
+        );
+        assert_eq!(trace.last().unwrap()["failed_step"], "Reply");
+    }
+}
+
+#[test]
+fn caster_review_rest_causal_post_focus_busy_is_live_same_budget_focus_once() {
+    for phone in [false, true] {
+        let values = if phone {
+            rest_tail_values()
+        } else {
+            rest_desktop_values()
+        };
+        let (mut polls, mut inputs, mut focuses) = (0, 0, 0);
+        let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+        let mut trace = Vec::new();
+        prove_rest_tail(&mut trace, phone, w, h, |step, _| {
+            match step {
+                RestTailStep::Enter => inputs += 1,
+                RestTailStep::Reply => {
+                    polls += 1;
+                    if polls > 1 {
+                        let mut v = values.2.clone();
+                        if polls < 4 {
+                            v["palette"]["effects"]["presentation_busy"] = json!(true);
+                            v["palette"]["focus"]["focused_is_disabled"] = json!(true);
+                            v["palette"]["focus"]["focused_reason_text"] =
+                                json!("Se așteaptă finalizarea acțiunii precedente.");
+                        }
+                        return Ok(v);
+                    }
+                }
+                RestTailStep::FocusCast => {
+                    focuses += 1;
+                    let mut v = values.2.clone();
+                    v["palette"]["effects"]["presentation_busy"] = json!(true);
+                    v["palette"]["focus"]["focused_is_disabled"] = json!(true);
+                    v["palette"]["focus"]["focused_reason_text"] =
+                        json!("Se așteaptă finalizarea acțiunii precedente.");
+                    return Ok(v);
+                }
+                RestTailStep::Clock(true) => assert_eq!((inputs, focuses, polls), (1, 1, 4)),
+                _ => {}
+            }
+            Ok(rest_specimen(step, &values))
+        })
+        .unwrap();
+        let counters: Vec<_> = trace
+            .iter()
+            .filter(|r| r["phase"] == "rest-live-budget")
+            .map(|r| r["natural_polls"].as_u64().unwrap())
+            .collect();
+        assert!(counters.windows(2).all(|p| p[0] <= p[1]));
+        assert_eq!(counters.last(), Some(&4));
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|r| r["phase"] == "rest-FIRST-positive-causal-witness")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn caster_review_rest_causal_post_focus_busy_exhausts_total_budget_not_a_second_window() {
+    let values = rest_tail_values();
+    let mut trace = Vec::new();
+    let (mut polls, mut inputs, mut focuses) = (0, 0, 0);
+    let result = prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+        let mut v = rest_specimen(step, &values);
+        match step {
+            RestTailStep::Enter => inputs += 1,
+            RestTailStep::FocusCast => focuses += 1,
+            RestTailStep::Reply => polls += 1,
+            RestTailStep::Clock(true) => panic!("cannot pause incomplete presentation"),
+            _ => {}
+        }
+        if step == RestTailStep::FocusCast || (step == RestTailStep::Reply && polls > 1) {
+            v = values.2.clone();
+            v["palette"]["effects"]["presentation_busy"] = json!(true);
+            v["palette"]["focus"]["focused_is_disabled"] = json!(true);
+            v["palette"]["focus"]["focused_reason_text"] =
+                json!("Se așteaptă finalizarea acțiunii precedente.");
+        }
+        Ok(v)
+    });
+    assert!(result.unwrap_err().contains("1200"));
+    assert_eq!((inputs, focuses, polls), (1, 1, 1200));
+    assert_eq!(trace.last().unwrap()["failed_step"], "Reply");
+}
+
+#[test]
+fn caster_review_rest_causal_transient_witness_does_not_require_rng_advance() {
+    let mut values = rest_tail_values();
+    values.2["palette"]["effects"]["rng_word_pos"] =
+        values.1["palette"]["effects"]["rng_word_pos"].clone();
+    values.3["palette"]["effects"]["rng_word_pos"] =
+        values.1["palette"]["effects"]["rng_word_pos"].clone();
+    let mut polls = 0;
+    let mut trace = Vec::new();
+    prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+        let mut v = rest_specimen(step, &values);
+        if step == RestTailStep::Reply {
+            polls += 1;
+            if polls == 1 {
+                v["palette"]["effects"]["turn"] = json!(ENEMY);
+                v["palette"]["effects"]["presentation_busy"] = json!(true);
+            }
+        }
+        Ok(v)
+    })
+    .unwrap();
+    assert_eq!(polls, 2);
+    let witness = trace
+        .iter()
+        .find(|r| r["phase"] == "rest-FIRST-positive-causal-witness")
+        .unwrap();
+    assert_eq!(witness["source"], "observed-Enemy-or-busy");
+}
+
+#[test]
+fn caster_review_rest_causal_scope_boss_unknown_and_malformed_word_fail_closed() {
+    let mut cases = vec![
+        ("/save/lap", json!(2)),
+        ("/save/ladder_progress", json!(4)), // actual first-lap Muma Pădurii boss/intro hold
+        ("/save/ladder_progress", Value::Null),
+        ("/save/seeded_opponent", json!({"encounter_id":"unknown"})),
+        ("/motion/generated_opponent", json!({"seed":0})),
+    ];
+    for word in [
+        Value::Null,
+        json!(5),
+        json!(""),
+        json!("+5"),
+        json!(" 5"),
+        json!("NaN"),
+        json!("340282366920938463463374607431768211456"),
+    ] {
+        cases.push(("/palette/effects/rng_word_pos", word));
+    }
+    for (path, bad) in cases {
+        let mut values = rest_tail_values();
+        for v in [&mut values.0, &mut values.1, &mut values.2, &mut values.3] {
+            *v.pointer_mut(path).expect(path) = bad.clone();
+        }
+        let mut steps = Vec::new();
+        let mut trace = Vec::new();
+        let result = prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+            steps.push(step);
+            Ok(rest_specimen(step, &values))
+        });
+        assert!(result.is_err(), "unknown scope/counter {path} {bad}");
+        assert!(!steps.contains(&RestTailStep::Enter));
+        assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+    }
+}
+
+#[test]
+fn caster_review_rest_causal_invalid_live_evidence_never_heals_even_when_busy() {
+    for phone in [false, true] {
+        let values = if phone {
+            rest_tail_values()
+        } else {
+            rest_desktop_values()
+        };
+        let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+        for (path, bad) in [
+            ("/screen", json!("Unknown")),
+            ("/screen", json!("GameOver")),
+            ("/save/current_mana", json!(10)),
+            ("/motion/player_x", Value::Null),
+            ("/motion/generated_opponent", json!({"seed":0})),
+            ("/palette/effects/layout/mobile", json!(!phone)),
+            ("/palette/effects/rng_word_pos", json!("bad")),
+            ("/palette/effects/rng_word_pos", json!("0")), // backward/reseeded
+            ("/palette/effects/presentation_busy", Value::Null),
+            ("/palette/effects/next_roll", json!(100)),
+            ("/palette/effects/turn", json!("unknown")),
+            ("/palette/effects/owner_checkpoint", json!("")),
+            ("/palette/focus/focused_id", json!(CAST)),
+            ("/palette/focus/focus_marker_visible", json!(false)),
+            ("/a11y/focused_entity", Value::Null),
+            ("/a11y/focused_rect/width", json!(43)),
+            ("/palette/effects/layout/window/height", json!(0)),
+        ] {
+            let mut polls = 0;
+            let mut trace = Vec::new();
+            let result = prove_rest_tail(&mut trace, phone, w, h, |step, _| {
+                let mut v = rest_specimen(step, &values);
+                if step == RestTailStep::Reply {
+                    polls += 1;
+                    if polls == 1 {
+                        v["palette"]["effects"]["presentation_busy"] = json!(true);
+                        *v.pointer_mut(path).expect(path) = bad.clone();
+                    }
+                }
+                Ok(v)
+            });
+            assert!(
+                result.is_err(),
+                "must reject FIRST invalid live {path} {bad}"
+            );
+            assert_eq!(polls, 1, "no later healed sample");
+        }
+    }
+    // Focus helper may observe legal busy, never wrong focus/geometry hidden by busy.
+    let values = rest_tail_values();
+    let mut trace = Vec::new();
+    let mut polls = 0;
+    assert!(
+        prove_rest_tail(&mut trace, true, 390., 844., |step, _| {
+            let mut v = rest_specimen(step, &values);
+            if step == RestTailStep::Reply {
+                polls += 1;
+            }
+            if step == RestTailStep::FocusCast {
+                v["palette"]["effects"]["presentation_busy"] = json!(true);
+                v["palette"]["focus"]["focused_id"] = json!("rest");
+            }
+            Ok(v)
+        })
+        .is_err()
+    );
+    assert_eq!(polls, 1);
+}
+
+#[test]
+fn caster_review_rest_causal_elapsed_and_poll_budget_never_reset_or_grant_grace() {
+    let mut trace = Vec::new();
+    assert!(
+        rest_live_budget(
+            Instant::now() - Duration::from_secs(31),
+            0,
+            &mut trace,
+            "UNIT expired before input work"
+        )
+        .is_err()
+    );
+    assert!(rest_live_budget(Instant::now(), 1200, &mut trace, "UNIT last existing poll").is_ok());
+    assert!(
+        rest_live_budget(
+            Instant::now(),
+            1201,
+            &mut trace,
+            "UNIT forbidden extra poll"
+        )
+        .is_err()
+    );
+    assert_eq!(trace[0]["max_elapsed_seconds"], 30);
+    assert_eq!(trace[2]["natural_polls"], 1201);
+}
+
+// Reviewer static counterexample, NOT an observed CI event or browser execution.
+#[test]
+fn caster_review_rest_reason_ready_disabled_unknown_cannot_release_healthy_cast() {
+    let mut values = rest_tail_values();
+    values.1["palette"]["effects"]["rng_word_pos"] = json!("5");
+    let mut offending = values.1.clone();
+    offending["palette"]["effects"]["rng_word_pos"] = json!("8");
+    offending["palette"]["focus"]["focused_is_disabled"] = json!(true);
+    offending["palette"]["focus"]["focused_reason_text"] = json!("UNKNOWN");
+    let mut steps = Vec::new();
+    let mut trace = Vec::new();
+    let result = prove_rest_tail(&mut trace, true, 390., 844., |step, trace| {
+        steps.push(step);
+        if step == RestTailStep::Reply {
+            let raw = offending.to_string();
+            trace.push(json!({"phase":"UNIT review-counterexample-raw-before-decode","raw_json_before_decode":raw}));
+            return serde_json::from_str(&raw).map_err(|e| e.to_string());
+        }
+        // Healthy affordable Cast continuation is deliberately AVAILABLE.
+        Ok(rest_specimen(step, &values))
+    });
+    assert!(
+        result.is_err(),
+        "READY disabled UNKNOWN Rest incorrectly PASSED/released focus: {steps:?}"
+    );
+    assert_eq!(
+        steps.iter().filter(|s| **s == RestTailStep::Enter).count(),
+        1
+    );
+    assert_eq!(
+        steps.iter().filter(|s| **s == RestTailStep::Reply).count(),
+        1
+    );
+    assert!(
+        !steps.contains(&RestTailStep::FocusCast),
+        "healthy Cast must remain UNREAD"
+    );
+    assert!(!steps.contains(&RestTailStep::Clock(true)));
+    assert!(!steps.contains(&RestTailStep::RecoveredPng));
+    assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+    let raw = trace
+        .iter()
+        .find(|r| r["phase"] == "UNIT review-counterexample-raw-before-decode")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(raw["raw_json_before_decode"].as_str().unwrap()).unwrap(),
+        offending
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|r| r["phase"] == "rest-live-before-validation" && r["observation"] == offending)
+    );
+    assert!(
+        !trace
+            .iter()
+            .any(|r| r["phase"] == "rest-FIRST-positive-causal-witness")
+    );
+}
+
+#[test]
+fn caster_review_rest_reason_unknown_or_malformed_disabled_always_fatal_before_witness() {
+    // Static reviewer counterexamples in synthetic envelopes, NOT actual CI.
+    for phone in [false, true] {
+        for active in [false, true] {
+            for cleanup_fails in [false, true] {
+                for reason in [
+                    json!("UNKNOWN"),
+                    json!("Mana insuficientă"),
+                    Value::Null,
+                    json!(5),
+                    json!({"reason":"UNKNOWN"}),
+                    json!([]),
+                ] {
+                    let mut values = if phone {
+                        rest_tail_values()
+                    } else {
+                        rest_desktop_values()
+                    };
+                    values.1["palette"]["effects"]["rng_word_pos"] = json!("5");
+                    let mut bad = values.1.clone();
+                    bad["palette"]["effects"]["rng_word_pos"] = json!("8");
+                    bad["palette"]["focus"]["focused_is_disabled"] = json!(true);
+                    // [] selects missing key rather than only JSON null.
+                    if reason == json!([]) {
+                        bad["palette"]["focus"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("focused_reason_text");
+                    } else {
+                        bad["palette"]["focus"]["focused_reason_text"] = reason;
+                    }
+                    if active {
+                        bad["palette"]["effects"]["turn"] = json!(ENEMY);
+                        bad["palette"]["effects"]["presentation_busy"] = json!(true);
+                    }
+                    let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+                    let mut steps = Vec::new();
+                    let mut trace = Vec::new();
+                    let mut false_acks = 0;
+                    let result = prove_rest_tail(&mut trace, phone, w, h, |step, trace| {
+                        steps.push(step);
+                        if step == RestTailStep::Clock(false) {
+                            false_acks += 1;
+                            if cleanup_fails && false_acks == 2 {
+                                return Err("UNIT false cleanup ACK failed".into());
+                            }
+                        }
+                        if step == RestTailStep::Reply {
+                            let raw = bad.to_string();
+                            trace.push(json!({"phase":"UNIT disabled-reason-raw-before-decode","raw_json_before_decode":raw}));
+                            return serde_json::from_str(&raw).map_err(|e| e.to_string());
+                        }
+                        // Healthy future is AVAILABLE but must remain UNREAD.
+                        Ok(rest_specimen(step, &values))
+                    });
+                    let error = result.unwrap_err();
+                    assert_eq!(error.contains("false cleanup ALSO failed"), cleanup_fails);
+                    assert_eq!(
+                        false_acks, 2,
+                        "mandatory false cleanup attempted even after offending sample"
+                    );
+                    for step in [RestTailStep::Enter, RestTailStep::Reply] {
+                        assert_eq!(steps.iter().filter(|s| **s == step).count(), 1);
+                    }
+                    assert!(!steps.contains(&RestTailStep::FocusCast));
+                    assert!(!steps.contains(&RestTailStep::Clock(true)));
+                    assert!(!steps.contains(&RestTailStep::RecoveredPng));
+                    assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+                    assert!(
+                        !trace
+                            .iter()
+                            .any(|r| r["phase"] == "rest-FIRST-positive-causal-witness")
+                    );
+                    assert!(
+                        trace
+                            .iter()
+                            .any(|r| r["phase"] == "rest-live-before-validation"
+                                && r["observation"] == bad)
+                    );
+                    let raw = trace
+                        .iter()
+                        .find(|r| r["phase"] == "UNIT disabled-reason-raw-before-decode")
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(
+                            raw["raw_json_before_decode"].as_str().unwrap()
+                        )
+                        .unwrap(),
+                        bad
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn caster_review_rest_reason_known_publication_lag_and_enabled_cost_or_null_stay_valid() {
+    for phone in [false, true] {
+        for (disabled, reason) in [
+            (true, json!("Se așteaptă finalizarea acțiunii precedente.")),
+            (true, json!("Nu e rândul tău.")),
+            (false, json!("+20 stamina · +10 mana")),
+            (false, Value::Null),
+        ] {
+            let values = if phone {
+                rest_tail_values()
+            } else {
+                rest_desktop_values()
+            };
+            let (w, h) = if phone { (390., 844.) } else { (1280., 800.) };
+            let mut steps = Vec::new();
+            prove_rest_tail(&mut Vec::new(), phone, w, h, |step, _| {
+                steps.push(step);
+                let mut v = rest_specimen(step, &values);
+                if step == RestTailStep::Reply {
+                    v["palette"]["focus"]["focused_is_disabled"] = json!(disabled);
+                    v["palette"]["focus"]["focused_reason_text"] = reason.clone();
+                }
+                Ok(v)
+            })
+            .unwrap();
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| **s == RestTailStep::FocusCast)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                steps.iter().filter(|s| **s == RestTailStep::Enter).count(),
+                1
+            );
+        }
+    }
+}
+
 // Synthetic tail protocol only; NOT real Rest, numeric pool or browser scroll proof.
 fn rest_tail_values() -> (Value, Value, Value, Value) {
     let (_, mut depleted) = depleted_actual_pair();
@@ -576,11 +1120,21 @@ fn rest_tail_values() -> (Value, Value, Value, Value) {
     depleted["palette"]["button_count"] = shape["palette"]["button_count"].clone();
     depleted["palette"]["phone"] = shape["palette"]["phone"].clone();
     depleted["palette"]["effects"]["layout"] = shape["palette"]["effects"]["layout"].clone();
+    depleted["save"]["lap"] = json!(1);
+    depleted["save"]["ladder_progress"] = json!(2);
+    depleted["save"]["seeded_opponent"] = Value::Null;
+    depleted["motion"]["generated_opponent"] = Value::Null;
+    depleted["palette"]["effects"]["layout"]["mobile"] = json!(true);
+    depleted["palette"]["effects"]["layout"]["stage"] =
+        json!({"x":0,"y":0,"width":390,"height":700});
+    depleted["a11y"]["focused_rect"] = shape["palette"]["phone"]["targets"][6].clone();
+    depleted["a11y"]["targets"] = shape["palette"]["phone"]["targets"].clone();
     let mut rest = depleted.clone();
     rest["palette"]["focus"]["focused_id"] = json!("rest");
     rest["palette"]["focus"]["focused_is_disabled"] = json!(false);
     rest["palette"]["phone"]["open_category"] = json!("utility");
     rest["palette"]["phone"]["open_action_ids"] = json!(["rest"]);
+    rest["palette"]["focus"]["focused_reason_text"] = json!("+20 stamina · +10 mana");
     let mut recovered = depleted.clone();
     recovered["palette"]["focus"]["focused_is_disabled"] = json!(false);
     // Actual30bd9cf ready-Cast observation publishes the cost here even enabled.
@@ -596,6 +1150,12 @@ fn rest_specimen(step: RestTailStep, values: &(Value, Value, Value, Value)) -> V
     match step {
         RestTailStep::Depleted => values.0.clone(),
         RestTailStep::FocusRest => values.1.clone(),
+        RestTailStep::Reply => {
+            let mut v = values.1.clone();
+            v["palette"]["effects"]["rng_word_pos"] =
+                values.2["palette"]["effects"]["rng_word_pos"].clone();
+            v
+        }
         RestTailStep::LogFocus
         | RestTailStep::BottomPng
         | RestTailStep::HomePng
@@ -670,25 +1230,39 @@ fn caster_review_rest_tail_transient_and_coalesced_both_preserve_real_checkpoint
             let (width, height) = if phone { (390., 844.) } else { (1280., 800.) };
             let mut paused = true; // actual preceding prefix will already be false
             let mut inputs = 0;
+            let mut polled = false;
             let mut trace = Vec::new();
-            prove_rest_tail(&mut trace, phone, width, height, |step, trace| {
+            prove_rest_tail(&mut trace, phone, width, height, |step, _| {
                 match step {
                     RestTailStep::Clock(value) => paused = value,
-                    RestTailStep::Enter => { assert!(!paused); inputs += 1; }
+                    RestTailStep::Enter => {
+                        assert!(!paused);
+                        inputs += 1;
+                    }
                     RestTailStep::Reply => {
                         assert!(!paused);
-                        if transient {
-                            let mut active = values.2.clone();
+                        if transient && !polled {
+                            polled = true;
+                            let mut active = values.1.clone();
                             active["palette"]["effects"]["turn"] = json!(ENEMY);
                             active["palette"]["effects"]["presentation_busy"] = json!(true);
-                            trace.push(json!({"phase":"UNIT synthetic transient NOT browser","observation":active}));
+                            active["palette"]["focus"]["focused_is_disabled"] = json!(true);
+                            active["palette"]["focus"]["focused_reason_text"] =
+                                json!("Se așteaptă finalizarea acțiunii precedente.");
+                            return Ok(active);
                         }
                     }
-                    RestTailStep::Baseline | RestTailStep::RecoveredPng | RestTailStep::LogFocus | RestTailStep::BottomPng | RestTailStep::HomePng | RestTailStep::EndPng => assert!(paused),
+                    RestTailStep::Baseline
+                    | RestTailStep::RecoveredPng
+                    | RestTailStep::LogFocus
+                    | RestTailStep::BottomPng
+                    | RestTailStep::HomePng
+                    | RestTailStep::EndPng => assert!(paused),
                     _ => assert!(!paused),
                 }
                 Ok(rest_specimen(step, &values))
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(inputs, 1);
             assert!(!paused);
             let reply = trace
@@ -832,10 +1406,15 @@ fn caster_review_rest_tail_wrong_or_missing_evidence_fatal_before_any_healed_sam
         });
         assert!(result.is_err(), "must reject {bad_step:?} {path}");
         assert_eq!(steps.last(), Some(&RestTailStep::Clock(false)));
+        let perpetual_live = bad_step == RestTailStep::Reply
+            && matches!(
+                path,
+                "/palette/effects/presentation_busy" | "/palette/effects/turn"
+            );
         assert_eq!(
             steps.iter().filter(|s| **s == bad_step).count(),
-            1,
-            "no later healed sample"
+            if perpetual_live { 1200 } else { 1 },
+            "legal perpetual live progress exhausts SAME bound; invalid evidence never heals"
         );
         assert!(trace.iter().any(|r| r["phase"] == "rest-reader-tail-fatal"));
         assert!(
@@ -911,8 +1490,14 @@ fn rest_desktop_actual_shape() -> Value {
     v
 }
 fn rest_desktop_values() -> (Value, Value, Value, Value) {
-    let (_, depleted) = depleted_actual_pair();
-    let rest = rest_desktop_actual_shape();
+    let (_, mut depleted) = depleted_actual_pair();
+    depleted["save"]["lap"] = json!(1);
+    depleted["save"]["ladder_progress"] = json!(2);
+    depleted["save"]["seeded_opponent"] = Value::Null;
+    depleted["motion"]["generated_opponent"] = Value::Null;
+    let mut rest = rest_desktop_actual_shape();
+    rest["save"] = depleted["save"].clone();
+    rest["motion"]["generated_opponent"] = Value::Null;
     let mut recovered = depleted.clone();
     recovered["palette"]["focus"]["focused_is_disabled"] = json!(false);
     recovered["palette"]["focus"]["focused_reason_text"] = json!("-5 mana");
