@@ -72,6 +72,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100.0"
 
 jobs:
   build-production:
@@ -82,8 +83,8 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
     steps:
     - uses: actions/checkout@v7
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
     - name: Set up Rust cache
@@ -94,6 +95,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
     - name: Build production bundle only
       run: cargo run --locked --package xtask -- web-smoke --build production --artifact-root target/web-smoke-bundles
     - name: Report producer rejection
@@ -130,8 +139,8 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
     steps:
     - uses: actions/checkout@v7
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
     - name: Set up Rust cache
@@ -142,6 +151,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
     - name: Build review bundle only
       run: cargo run --locked --package xtask -- web-smoke --build review --artifact-root target/web-smoke-bundles
     - name: Report producer rejection
@@ -182,8 +199,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -197,6 +214,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     # ubuntu-latest ships a recent stable Chrome at google-chrome-stable;
     # headless_chrome's `default_executable()` finds it on PATH directly
@@ -271,8 +296,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -286,6 +311,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -340,8 +373,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -355,6 +388,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -396,8 +437,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -411,6 +452,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -455,8 +504,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -470,6 +519,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -513,8 +570,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -528,6 +585,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -578,8 +643,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -593,6 +658,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -638,8 +711,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -653,6 +726,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -716,8 +797,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -731,6 +812,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -780,8 +869,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -795,6 +884,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -834,8 +931,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -849,6 +946,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -901,8 +1006,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -916,6 +1021,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -955,8 +1068,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -970,6 +1083,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
@@ -1013,8 +1134,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Add wasm target
-      run: rustup target add wasm32-unknown-unknown
+    - name: Install pinned browser Rust toolchain
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.11
@@ -1028,6 +1149,14 @@ jobs:
       uses: taiki-e/install-action@v2.86.2
       with:
         tool: trunk
+
+    - name: Verify pinned Rust selection
+      run: |
+        rustc -Vv
+        cargo -V
+        test "$RUSTUP_TOOLCHAIN" = "1.100.0"
+        test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+        test "$(cargo --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
     - name: Verify Chrome is available
       run: google-chrome-stable --version || google-chrome --version
