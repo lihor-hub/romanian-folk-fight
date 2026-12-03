@@ -77,7 +77,7 @@ pub fn max_stamina(attrs: &Attributes) -> i32 {
 /// who never spends on magie never gains a mana pool. The spell issue
 /// consumes this hook.
 pub fn max_mana(attrs: &Attributes) -> i32 {
-    MANA_PER_MAGIE * attrs.magie as i32
+    (i64::from(MANA_PER_MAGIE) * i64::from(attrs.magie)).min(i64::from(i32::MAX)) as i32
 }
 
 /// Base damage dealt before modifiers: `2 + putere`.

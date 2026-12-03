@@ -46,11 +46,15 @@ pub enum LineKey {
     Taunted,
     /// Social penalty backfires on the actor.
     TauntBackfired,
+    /// Guaranteed-hit direct damage spell, no narration RNG.
+    Cast,
+    /// Actual positive mana recovery, no narration RNG.
+    ManaRecovered,
 }
 
 impl LineKey {
     /// Every key, for coverage tests and per-key bookkeeping.
-    pub const ALL: [LineKey; 16] = [
+    pub const ALL: [LineKey; 18] = [
         LineKey::FightStart,
         LineKey::BossIntro,
         LineKey::Missed,
@@ -67,6 +71,8 @@ impl LineKey {
         LineKey::Victory,
         LineKey::Taunted,
         LineKey::TauntBackfired,
+        LineKey::Cast,
+        LineKey::ManaRecovered,
     ];
 
     /// Number of keys; sizes the announcer's last-pick table.
@@ -82,6 +88,20 @@ impl LineKey {
 /// coverage test in `super::tests` enforces it.
 pub const fn pool(key: LineKey) -> &'static [&'static str] {
     match key {
+        LineKey::Cast => &[
+            "Foc: {dmg} daune!",
+            "Foc vrăjit: {dmg}!",
+            "Foc de vrajă: {dmg}!",
+            "Foc arzător: {dmg}!",
+            "Foc chemat: {dmg}!",
+        ],
+        LineKey::ManaRecovered => &[
+            "{actor} recuperează {amount} mana.",
+            "Răgazul îi întoarce lui {actor} {amount} mana.",
+            "{actor} își adună puterile: plus {amount} mana.",
+            "În liniște, {actor} regăsește {amount} mana.",
+            "{actor} răsuflă: {amount} mana recuperată.",
+        ],
         LineKey::Taunted => &[
             "{actor} îl ia peste picior pe {opponent}: minus {amount} puncte la lovire!",
             "Vorba lui {actor} îl încurcă pe {opponent}: {amount} puncte la lovire mai puțin!",

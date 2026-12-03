@@ -37,6 +37,7 @@ fn direct_shove(
         &mut rng,
         &mut log,
         &mut lifecycle,
+        None,
     )
 }
 

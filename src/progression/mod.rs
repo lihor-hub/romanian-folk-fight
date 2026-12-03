@@ -770,6 +770,7 @@ mod tests {
 
         let mut app = test_app();
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Someone".to_string(),
             attributes: Attributes {
                 putere: 9,

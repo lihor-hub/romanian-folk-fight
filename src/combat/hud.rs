@@ -67,6 +67,13 @@ pub(super) struct HudScreen;
 pub(super) enum Pool {
     Health,
     Stamina,
+    Mana,
+}
+
+#[derive(Component)]
+pub(super) struct PoolRow {
+    pub side: CombatSide,
+    pub pool: Pool,
 }
 
 /// The colored fill node of a bar; its width is driven every frame from the
@@ -115,6 +122,85 @@ pub(super) struct ActionBarRoot;
 /// `FighterPanelRoot` already documents for the fighter status panels.
 #[derive(Component)]
 pub(crate) struct LogPanelRoot;
+
+/// UI-only bounded phone log mount. Snapshot/follow input policy is separate
+/// from combat history, mana, turns and persistence.
+#[derive(Component)]
+pub(crate) struct BoundedPhoneLog {
+    pub focus_group: Entity,
+    pub viewport: Entity,
+    pub mount_pending: bool,
+    pub reader: BoundedLogReader,
+    pub original_text_node: Node,
+    pub original_accessibility: Option<bevy::a11y::AccessibilityNode>,
+}
+
+/// One bounded displayed projection, never another history or combat resource.
+pub(crate) struct BoundedLogReader {
+    frozen: Option<String>,
+    was_focused: bool,
+    follow_bottom: bool,
+    user_scroll: bool,
+    anchor: Option<(usize, usize, usize, f32)>,
+    layout: Option<(Vec2, Vec2, f32)>,
+}
+impl Default for BoundedLogReader {
+    fn default() -> Self {
+        Self {
+            frozen: None,
+            was_focused: false,
+            follow_bottom: true,
+            user_scroll: false,
+            anchor: None,
+            layout: None,
+        }
+    }
+}
+
+#[path = "hud/reader.rs"]
+mod reader;
+#[cfg(test)]
+pub(crate) use reader::log_glyph_anchor;
+pub(super) use reader::{
+    log_accessibility, measure_log_painted_extent, settle_log_reader, sync_log_accessibility,
+};
+
+pub(crate) fn log_scroll_viewport() -> impl Bundle {
+    (
+        crate::ui_widgets::Scrollable,
+        ScrollPosition::default(),
+        Node {
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            min_height: Val::Px(0.0),
+            flex_direction: FlexDirection::Column,
+            overflow: Overflow::scroll_y(),
+            ..default()
+        },
+    )
+}
+
+/// Resolve the initial bottom only from actual layout, never a timer/cache or
+/// an invented oversized offset. This is the structural mount's first step.
+pub(crate) fn settle_log_scroll_mount(
+    mut logs: Query<&mut BoundedPhoneLog>,
+    mut views: Query<(&ComputedNode, &mut ScrollPosition)>,
+) {
+    for mut log in &mut logs {
+        if !log.mount_pending {
+            continue;
+        }
+        let Ok((node, mut scroll)) = views.get_mut(log.viewport) else {
+            continue;
+        };
+        if node.size().min_element() <= 0.0 {
+            continue;
+        }
+        scroll.0.y =
+            ((node.content_size().y - node.size().y) * node.inverse_scale_factor()).max(0.0);
+        log.mount_pending = false;
+    }
+}
 
 /// The last [`LOG_CAPACITY`] combat-log lines, oldest first. Lives only while
 /// the fight screen is up.
@@ -184,6 +270,12 @@ pub fn distance_label(separation: f32) -> &'static str {
 /// the action; `opponent` is the other fighter (the one blocking or defeated).
 pub fn log_line(actor: &str, opponent: &str, event: CombatEvent) -> String {
     match event {
+        CombatEvent::OutOfMana { .. } => String::new(),
+        CombatEvent::Cast { spell, dmg, .. } => format!(
+            "{actor} rostește {}: {dmg} daune pentru {opponent}.",
+            spell.definition().name
+        ),
+        CombatEvent::ManaRecovered { amount } => format!("{actor} recuperează {amount} mana."),
         CombatEvent::Missed => format!("{actor} ratează lovitura."),
         CombatEvent::OutOfReach => format!("{actor} este prea departe pentru lovitură."),
         CombatEvent::Hit { dmg } => format!("{actor} lovește pentru {dmg}!"),
@@ -240,8 +332,18 @@ pub(super) fn spawn_hud(
     action_pictograms: Res<action_palette::ActionPictograms>,
     palette: Res<Palette>,
     accessibility: Res<AccessibilityPreferences>,
+    player: Option<Res<crate::creation::PlayerCharacter>>,
 ) {
     commands.insert_resource(CombatLog::default());
+    let context = player.as_deref().map_or_else(
+        super::actions::DescriptorContext::spawn_placeholder,
+        |player| {
+            super::actions::DescriptorContext::spawn_placeholder()
+                .with_caster(player.attributes, player.caster)
+        },
+    );
+    let mut descriptors = super::actions::generate_action_descriptors(&context);
+    descriptors.extend(extra_descriptors.0.iter().cloned());
     let is_mobile = viewport.is_mobile;
     let high_contrast = accessibility.high_contrast;
     commands
@@ -285,7 +387,7 @@ pub(super) fn spawn_hud(
                 &ui_font,
                 &panel_texture,
                 is_mobile,
-                &extra_descriptors,
+                &descriptors,
                 &action_pictograms,
                 &viewport,
                 &letterbox,
@@ -444,6 +546,7 @@ fn fighter_panel(
             ),
             bar(side, Pool::Health, ui_font, palette),
             bar(side, Pool::Stamina, ui_font, palette),
+            bar(side, Pool::Mana, ui_font, palette),
             super::effect_ui::desktop_summary(side),
         ],
     )
@@ -466,9 +569,16 @@ fn bar(side: CombatSide, pool: Pool, ui_font: &UiFont, palette: &Palette) -> imp
     let fill_color = match pool {
         Pool::Health => palette.hp_fill,
         Pool::Stamina => palette.stamina_fill,
+        Pool::Mana => palette.text_primary,
     };
     (
+        PoolRow { side, pool },
         Node {
+            display: if pool == Pool::Mana {
+                Display::None
+            } else {
+                Display::Flex
+            },
             width: Val::Percent(100.0),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
@@ -498,7 +608,7 @@ fn bar(side: CombatSide, pool: Pool, ui_font: &UiFont, palette: &Palette) -> imp
             ),
             (
                 Text::new(""),
-                ui_font.text_font(14.0),
+                ui_font.text_font(if pool == Pool::Mana { 16.0 } else { 14.0 }),
                 TextColor(palette.text_primary),
                 HudLabel::Pool { side, pool },
             ),
@@ -554,13 +664,18 @@ pub(super) fn log_layout(is_mobile: bool) -> Node {
     }
 }
 
+type FighterDisplayItem<'a> = (
+    &'a FighterName,
+    &'a Health,
+    &'a Stamina,
+    Option<&'a crate::spells::Mana>,
+    Option<&'a crate::spells::KnownSpells>,
+    &'a crate::character::Attributes,
+);
+
 /// Query for the display data of one side's fighter.
-type SideData<'w, 's, Side, OtherSide> = Query<
-    'w,
-    's,
-    (&'static FighterName, &'static Health, &'static Stamina),
-    (With<Side>, Without<OtherSide>),
->;
+type SideData<'w, 's, Side, OtherSide> =
+    Query<'w, 's, FighterDisplayItem<'static>, (With<Side>, Without<OtherSide>)>;
 type PlayerData<'w, 's> = SideData<'w, 's, PlayerFighter, EnemyFighter>;
 type EnemyData<'w, 's> = SideData<'w, 's, EnemyFighter, PlayerFighter>;
 
@@ -569,7 +684,7 @@ fn side_data<'a>(
     side: CombatSide,
     player: &'a PlayerData,
     enemy: &'a EnemyData,
-) -> Option<(&'a FighterName, &'a Health, &'a Stamina)> {
+) -> Option<FighterDisplayItem<'a>> {
     match side {
         CombatSide::Player => player.single().ok(),
         CombatSide::Enemy => enemy.single().ok(),
@@ -577,10 +692,16 @@ fn side_data<'a>(
 }
 
 /// The `(current, max)` of one pool.
-fn pool_values(pool: Pool, health: &Health, stamina: &Stamina) -> (i32, i32) {
+fn pool_values(
+    pool: Pool,
+    health: &Health,
+    stamina: &Stamina,
+    mana: Option<&crate::spells::Mana>,
+) -> (i32, i32) {
     match pool {
         Pool::Health => (health.current, health.max),
         Pool::Stamina => (stamina.current, stamina.max),
+        Pool::Mana => mana.map_or((0, 0), |mana| (mana.current, mana.max)),
     }
 }
 
@@ -589,12 +710,27 @@ pub(super) fn update_bar_fills(
     player: PlayerData,
     enemy: EnemyData,
     mut fills: Query<(&BarFill, &mut Node)>,
+    mut rows: Query<(&PoolRow, &mut Node), Without<BarFill>>,
 ) {
+    for (row, mut node) in &mut rows {
+        let trained =
+            side_data(row.side, &player, &enemy).is_some_and(|(_, _, _, _, known, attributes)| {
+                attributes.magie > 0 && known.is_some_and(|known| !known.is_empty())
+            });
+        let display = if row.pool == Pool::Mana && !trained {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
     for (fill, mut node) in &mut fills {
-        let Some((_, health, stamina)) = side_data(fill.side, &player, &enemy) else {
+        let Some((_, health, stamina, mana, _, _)) = side_data(fill.side, &player, &enemy) else {
             continue;
         };
-        let (current, max) = pool_values(fill.pool, health, stamina);
+        let (current, max) = pool_values(fill.pool, health, stamina, mana);
         let width = Val::Percent(bar_percent(current, max));
         if node.width != width {
             node.width = width;
@@ -603,7 +739,14 @@ pub(super) fn update_bar_fills(
 }
 
 /// Query filter: any fighter datum a HUD label displays changed this frame.
-type FighterDataChanged = Or<(Changed<FighterName>, Changed<Health>, Changed<Stamina>)>;
+type FighterDataChanged = Or<(
+    Changed<FighterName>,
+    Changed<Health>,
+    Changed<Stamina>,
+    Changed<crate::spells::Mana>,
+    Changed<crate::spells::KnownSpells>,
+    Changed<crate::character::Attributes>,
+)>;
 
 /// Query for optional Boss component on the enemy fighter.
 type EnemyWithMaybeBoss<'w, 's> = Query<'w, 's, Option<&'static Boss>, With<EnemyFighter>>;
@@ -630,7 +773,7 @@ pub(super) fn update_labels(
         let side = match label {
             HudLabel::Name(side) | HudLabel::Pool { side, .. } => *side,
         };
-        let Some((name, health, stamina)) = side_data(side, &player, &enemy) else {
+        let Some((name, health, stamina, mana, _, _)) = side_data(side, &player, &enemy) else {
             continue;
         };
         color.0 = match label {
@@ -647,8 +790,12 @@ pub(super) fn update_labels(
                 _ => name.0.clone(),
             },
             HudLabel::Pool { pool, .. } => {
-                let (current, max) = pool_values(*pool, health, stamina);
-                format!("{current}/{max}")
+                let (current, max) = pool_values(*pool, health, stamina, mana);
+                if *pool == Pool::Mana {
+                    format!("Mana {current}/{max}")
+                } else {
+                    format!("{current}/{max}")
+                }
             }
         };
         if text.0 != value {
@@ -670,6 +817,9 @@ pub(super) fn collect_log_lines(
     let player_name = player.single().map(|n| n.0.as_str()).unwrap_or("?");
     let enemy_name = enemy.single().map(|n| n.0.as_str()).unwrap_or("?");
     for CombatLogEvent { actor, event, .. } in events.read().copied() {
+        if matches!(event, CombatEvent::OutOfMana { .. }) {
+            continue;
+        }
         let (actor_name, opponent_name) = match actor {
             CombatSide::Player => (player_name, enemy_name),
             CombatSide::Enemy => (enemy_name, player_name),
@@ -682,20 +832,80 @@ pub(super) fn collect_log_lines(
 /// the display to the last [`MOBILE_LOG_LINES`] under the mobile breakpoint
 /// (#31) and to [`DESKTOP_LOG_LINES`] otherwise (combat redesign §6), and
 /// keeps its color in sync with `palette.combat_log_text` (#214).
+#[allow(clippy::too_many_arguments)] // Independent Bevy ECS read/write parameters.
 pub(super) fn update_log_text(
     log: Res<CombatLog>,
     viewport: Res<ViewportInfo>,
     palette: Res<Palette>,
-    mut texts: Query<(&mut Text, &mut TextColor), With<LogText>>,
+    focus: Option<Res<crate::ui_widgets::focus::InputFocus>>,
+    mut input: MessageReader<crate::ui_widgets::ScrollRegionInput>,
+    mut regions: Query<(Entity, &mut BoundedPhoneLog)>,
+    views: Query<(&ComputedNode, &ScrollPosition)>,
+    mut texts: Query<(&mut Text, &mut TextColor, Option<&mut Label>), With<LogText>>,
 ) {
-    for (mut text, mut color) in &mut texts {
-        let value = if viewport.is_mobile {
+    let mut region = regions.single_mut().ok();
+    let mut user_scrolled = false;
+    let mut end = false;
+    for event in input.read() {
+        if region
+            .as_ref()
+            .is_some_and(|(_, state)| state.viewport == event.viewport)
+        {
+            user_scrolled = true;
+            end |= event.end;
+        }
+    }
+    for (mut text, mut color, label) in &mut texts {
+        let live = if viewport.is_mobile {
             log.to_text_capped(MOBILE_LOG_LINES)
         } else {
             log.to_text_capped(DESKTOP_LOG_LINES)
         };
+        let value = if let Some((root, state)) = region.as_mut() {
+            state.reader.user_scroll = user_scrolled;
+            let focused = focus
+                .as_ref()
+                .is_some_and(|focus| focus.get() == Some(*root));
+            if end || (state.reader.was_focused && !focused) {
+                state.reader.frozen = None;
+                state.reader.follow_bottom = true;
+                state.mount_pending = true;
+            } else if user_scrolled && let Ok((node, scroll)) = views.get(state.viewport) {
+                let maximum =
+                    ((node.content_size().y - node.size().y) * node.inverse_scale_factor()).max(0.);
+                if scroll.0.y < maximum {
+                    state.reader.follow_bottom = false;
+                    // Routed pointer intent is reading even without keyboard
+                    // focus. Only a real log→other focus transition above blurs.
+                    if state.reader.frozen.is_none() {
+                        state.reader.frozen = Some(text.0.clone());
+                    }
+                } else {
+                    state.reader.frozen = None;
+                    state.reader.follow_bottom = true;
+                    state.mount_pending = true;
+                }
+            }
+            state.reader.was_focused = focused;
+            if let Some(frozen) = &state.reader.frozen {
+                frozen.clone()
+            } else {
+                if text.0 != live {
+                    state.reader.follow_bottom = true;
+                    state.mount_pending = true;
+                }
+                live
+            }
+        } else {
+            live
+        };
         if text.0 != value {
             text.0 = value;
+            // Bevy's real label accessibility system listens to Changed<Label>,
+            // not Changed<Text>. Refresh this ONE existing content node only.
+            if let Some(mut label) = label {
+                label.set_changed();
+            }
         }
         if color.0 != palette.combat_log_text {
             color.0 = palette.combat_log_text;
@@ -724,6 +934,7 @@ pub(super) fn sync_hud_palette(
         background.0 = match fill.pool {
             Pool::Health => palette.hp_fill,
             Pool::Stamina => palette.stamina_fill,
+            Pool::Mana => palette.text_primary,
         };
     }
 }
@@ -867,6 +1078,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         app.update();
@@ -1464,7 +1676,27 @@ mod tests {
             .query::<&BarFill>()
             .iter(app.world())
             .count();
-        assert_eq!(fills, 4, "hp + stamina fill per fighter");
+        assert_eq!(fills, 6, "hp + stamina + reserved mana fill per fighter");
+        let rows = app
+            .world_mut()
+            .query::<(&PoolRow, &Node)>()
+            .iter(app.world())
+            .map(|(row, node)| (row.pool, node.display))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter()
+                .filter(|(pool, display)| *pool != Pool::Mana && *display != Display::None)
+                .count(),
+            4,
+            "exactly the original hp/stamina rows remain visible"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(pool, display)| *pool == Pool::Mana && *display == Display::None)
+                .count(),
+            2,
+            "untrained magic NPC and magic-zero hero have no visible mana UI"
+        );
         let logs = app
             .world_mut()
             .query_filtered::<(), With<LogText>>()
@@ -1717,6 +1949,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         app.insert_resource(Level {
@@ -1914,6 +2147,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(crate::roster::LadderProgress(4)); // Muma Pădurii, the first boss
         app.insert_resource(CombatRng(strikes_rng(4)));
@@ -1961,6 +2195,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         app.insert_resource(AccessibilityPreferences {
@@ -1991,11 +2226,20 @@ mod tests {
             .iter(app.world())
             .map(|(fill, bg)| (fill.pool, bg.0))
             .collect();
-        assert_eq!(fills.len(), 4, "two fighters x two pools");
+        assert_eq!(fills.len(), 6, "two fighters x three factory pools");
+        assert!(
+            app.world_mut()
+                .query::<(&PoolRow, &Node)>()
+                .iter(app.world())
+                .filter(|(row, _)| row.pool == Pool::Mana)
+                .all(|(_, node)| node.display == Display::None),
+            "untrained mana rows must remain absent from layout"
+        );
         for (pool, color) in fills {
             let expected = match pool {
                 Pool::Health => Palette::high_contrast().hp_fill,
                 Pool::Stamina => Palette::high_contrast().stamina_fill,
+                Pool::Mana => Palette::high_contrast().text_primary,
             };
             assert_eq!(color, expected, "{pool:?}");
         }
@@ -2052,6 +2296,7 @@ mod tests {
             let expected = match pool {
                 Pool::Health => Palette::high_contrast().hp_fill,
                 Pool::Stamina => Palette::high_contrast().stamina_fill,
+                Pool::Mana => Palette::high_contrast().text_primary,
             };
             assert_eq!(color, expected, "{pool:?}");
         }

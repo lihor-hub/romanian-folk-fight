@@ -208,7 +208,21 @@ pub(crate) struct PhonePaletteState {
 /// [`CategoryButton`]s, spawned once per fight (category membership is
 /// stable for the lifetime of a fight).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-struct PhoneCategoryRow;
+pub(super) struct PhoneCategoryRow;
+
+/// Complete registered membership, including closed phone categories. Resource
+/// availability changes do not rebuild; actual membership changes do.
+#[derive(Component)]
+pub(super) struct DescriptorMembership(Vec<ActionId>);
+
+fn phone_category_gap(stage_width: f32, count: usize) -> f32 {
+    if count < 2 {
+        return PHONE_ROW_GAP;
+    }
+    let available = (stage_width - 16.0 - 2.0 * ACTION_BAR_PADDING).max(0.0);
+    ((available - ACTION_BUTTON_TOUCH_TARGET * count as f32) / (count - 1) as f32)
+        .clamp(0.0, PHONE_ROW_GAP)
+}
 
 /// Marker for the phone bar's action row (#199): empty while
 /// [`PhonePaletteState::open`] is `None`, populated with the open category's
@@ -286,6 +300,13 @@ pub(super) fn load_action_pictograms(
             .0
             .insert(id, asset_server.load(format!("ui/pictograms/{id}.png")));
     }
+    for definition in crate::spells::SpellDefinition::ALL {
+        if let Some(asset) = definition.pictogram_asset {
+            icons
+                .0
+                .insert(definition.action_id, asset_server.load(asset));
+        }
+    }
 }
 
 /// The desktop banner's §3 decision order — strikes, movement, defense,
@@ -293,12 +314,13 @@ pub(super) fn load_action_pictograms(
 /// [`super::actions::CATEGORY_ORDER`]: the banner reads top-to-bottom as
 /// "what do I want to do this turn", while the phone's category strip keeps
 /// its established attack-first disclosure order.
-const BANNER_CATEGORY_ORDER: [ActionCategory; 5] = [
+const BANNER_CATEGORY_ORDER: [ActionCategory; 6] = [
     ActionCategory::Strikes,
     ActionCategory::Movement,
     ActionCategory::Defense,
     ActionCategory::Utility,
     ActionCategory::Special,
+    ActionCategory::Spells,
 ];
 
 /// The banner's Romanian group headers (§3). "Lovituri" (strikes as a
@@ -311,6 +333,7 @@ fn banner_category_label(category: ActionCategory) -> &'static str {
         ActionCategory::Defense => "Apărare",
         ActionCategory::Utility => "Refacere",
         ActionCategory::Special => "Special",
+        ActionCategory::Spells => "Vrăji",
     }
 }
 
@@ -395,7 +418,7 @@ pub(super) fn spawn_action_bar(
     ui_font: &UiFont,
     panel_texture: &PanelTexture,
     is_mobile: bool,
-    extra: &ExtraDescriptors,
+    descriptors: &[ActionDescriptor],
     icons: &ActionPictograms,
     viewport: &ViewportInfo,
     letterbox: &LetterboxRect,
@@ -404,10 +427,19 @@ pub(super) fn spawn_action_bar(
         // The phone bar itself holds only text category buttons; its action
         // rows (and their pictogram tiles) spawn later, on category open —
         // see `sync_phone_open_category`.
-        spawn_phone_action_bar(parent, ui_font, extra, viewport, letterbox);
+        spawn_phone_action_bar(parent, ui_font, descriptors, viewport, letterbox);
         return;
     }
-    spawn_desktop_banner(parent, ui_font, panel_texture, extra, icons);
+    spawn_desktop_banner(parent, ui_font, panel_texture, descriptors, icons);
+}
+
+fn banner_required_height(descriptors: &[ActionDescriptor]) -> f32 {
+    let rows = descriptors.len() as f32;
+    let groups = banner_groups(descriptors).len() as f32;
+    rows * (BANNER_ROW_HEIGHT + BANNER_ROW_GAP)
+        + groups * BANNER_HEADER_HEIGHT
+        + (groups - 1.0).max(0.0) * BANNER_GROUP_GAP
+        + ACTION_BAR_PADDING.max(PANEL_BORDER_INSET) * 2.0
 }
 
 /// §3's desktop command banner: a ~200px embroidered-linen column anchored
@@ -426,7 +458,7 @@ fn spawn_desktop_banner(
     parent: &mut ChildSpawnerCommands,
     ui_font: &UiFont,
     panel_texture: &PanelTexture,
-    extra: &ExtraDescriptors,
+    descriptors: &[ActionDescriptor],
     icons: &ActionPictograms,
 ) {
     let node = Node {
@@ -441,21 +473,15 @@ fn spawn_desktop_banner(
         ..default()
     };
 
-    let mut descriptors = generate_action_descriptors(&DescriptorContext::spawn_placeholder());
-    descriptors.extend(extra.0.iter().cloned());
-    let groups = banner_groups(&descriptors);
-    let rows = descriptors.len() as f32;
-    let count = groups.len() as f32;
-    let required_height = rows * (BANNER_ROW_HEIGHT + BANNER_ROW_GAP)
-        + count * BANNER_HEADER_HEIGHT
-        + (count - 1.0).max(0.0) * BANNER_GROUP_GAP
-        + ACTION_BAR_PADDING.max(PANEL_BORDER_INSET) * 2.0;
+    let groups = banner_groups(descriptors);
+    let required_height = banner_required_height(descriptors);
 
     parent
         .spawn((
             panel_bundle(panel_texture, node),
             BackgroundColor(PANEL_LINEN),
             ActionBarRoot,
+            DescriptorMembership(descriptors.iter().map(|descriptor| descriptor.id).collect()),
             // #213: one shared focus region for the whole banner — see
             // `crate::ui_widgets::focus`'s registration API.
             TabGroup::new(0),
@@ -614,7 +640,7 @@ fn spawn_banner_row(
 fn spawn_phone_action_bar(
     parent: &mut ChildSpawnerCommands,
     ui_font: &UiFont,
-    extra: &ExtraDescriptors,
+    descriptors: &[ActionDescriptor],
     viewport: &ViewportInfo,
     letterbox: &LetterboxRect,
 ) {
@@ -629,15 +655,14 @@ fn spawn_phone_action_bar(
         ..default()
     };
 
-    let mut descriptors = generate_action_descriptors(&DescriptorContext::spawn_placeholder());
-    descriptors.extend(extra.0.iter().cloned());
-    let groups = group_by_category(&descriptors);
+    let groups = group_by_category(descriptors);
 
     parent
         .spawn((
             node,
             BackgroundColor(PANEL_LINEN),
             ActionBarRoot,
+            DescriptorMembership(descriptors.iter().map(|descriptor| descriptor.id).collect()),
             // #213: one shared focus region for both rows — see
             // `crate::ui_widgets::focus`'s registration API. The action row
             // is spawned first (top), so it tabs before the category row
@@ -657,7 +682,7 @@ fn spawn_phone_action_bar(
             bar.spawn((
                 Node {
                     flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(PHONE_ROW_GAP),
+                    column_gap: Val::Px(phone_category_gap(letterbox.size.x, groups.len())),
                     ..default()
                 },
                 PhoneCategoryRow,
@@ -943,8 +968,16 @@ pub(crate) fn handle_category_buttons(
 /// enough to run unconditionally every frame — at most four entities.
 pub(super) fn update_category_button_backgrounds(
     state: Res<PhonePaletteState>,
+    letterbox: Res<LetterboxRect>,
     mut buttons: Query<(&Interaction, &CategoryButton, &mut BackgroundColor)>,
+    mut rows: Query<&mut Node, With<PhoneCategoryRow>>,
 ) {
+    let gap = Val::Px(phone_category_gap(letterbox.size.x, buttons.iter().count()));
+    for mut row in &mut rows {
+        if row.column_gap != gap {
+            row.column_gap = gap;
+        }
+    }
     for (interaction, button, mut background) in &mut buttons {
         background.0 = match interaction {
             Interaction::Pressed => BUTTON_PRESSED,
@@ -971,7 +1004,12 @@ type AvailabilityControlled = (
 type PlayerStats<'w, 's> = Query<
     'w,
     's,
-    (&'static Stamina, &'static Attributes),
+    (
+        &'static Stamina,
+        &'static Attributes,
+        &'static crate::spells::Mana,
+        &'static crate::spells::KnownSpells,
+    ),
     (With<PlayerFighter>, Without<EnemyFighter>),
 >;
 
@@ -980,6 +1018,16 @@ type PlayerStats<'w, 's> = Query<
 /// systems' signatures can never drift apart.
 type EnemyStats<'w, 's> =
     Query<'w, 's, &'static Attributes, (With<EnemyFighter>, Without<PlayerFighter>)>;
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct DescriptorReads<'w, 's> {
+    turn: Option<Res<'w, CombatTurn>>,
+    positions: Res<'w, DuelPositions>,
+    presentation: Option<Res<'w, CombatPresentation>>,
+    effects: Option<Res<'w, CombatEffects>>,
+    player: PlayerStats<'w, 's>,
+    enemy: EnemyStats<'w, 's>,
+}
 
 /// Builds the live descriptor list both [`update_action_buttons`] (desktop
 /// and phone reconciliation alike) and [`sync_phone_open_category`] (the
@@ -995,9 +1043,9 @@ fn live_descriptors(
     enemy: &EnemyStats,
     extra: &ExtraDescriptors,
 ) -> Vec<ActionDescriptor> {
-    let (player_stamina, player_attributes) = player
+    let (player_stamina, player_attributes, player_mana, player_known) = player
         .single()
-        .map(|(stamina, attrs)| (stamina.current, *attrs))
+        .map(|(stamina, attrs, mana, known)| (stamina.current, *attrs, *mana, *known))
         .unwrap_or_default();
     let enemy_attributes = enemy.single().copied().unwrap_or_default();
     let ctx = DescriptorContext {
@@ -1007,6 +1055,8 @@ fn live_descriptors(
         separation: positions.separation(),
         player_wall_pinned: positions.is_wall_pinned(CombatSide::Player),
         player_stamina,
+        player_mana,
+        player_known,
         player_attributes,
         enemy_attributes,
         presentation_busy,
@@ -1358,9 +1408,10 @@ pub(super) fn rebuild_action_bar_on_breakpoint_change(
     mut phone_state: ResMut<PhonePaletteState>,
     mut input_focus: ResMut<InputFocus>,
     hud_root: Query<Entity, With<HudScreen>>,
-    action_bar: Query<Entity, With<ActionBarRoot>>,
+    action_bar: Query<(Entity, Option<&DescriptorMembership>), With<ActionBarRoot>>,
     parents: Query<&ChildOf>,
     mut last_is_mobile: Local<Option<bool>>,
+    source: DescriptorReads,
 ) {
     let Ok(hud_root) = hud_root.single() else {
         // No HUD yet (outside the fight): forget the last-seen breakpoint so
@@ -1369,19 +1420,37 @@ pub(super) fn rebuild_action_bar_on_breakpoint_change(
         *last_is_mobile = None;
         return;
     };
+    let descriptors = live_descriptors(
+        source.turn.as_deref(),
+        &source.positions,
+        source
+            .presentation
+            .as_deref()
+            .is_some_and(CombatPresentation::is_busy),
+        source.effects.as_deref(),
+        &source.player,
+        &source.enemy,
+        &extra,
+    );
+    let ids: Vec<_> = descriptors.iter().map(|descriptor| descriptor.id).collect();
+    let same_membership = action_bar
+        .single()
+        .ok()
+        .and_then(|(_, membership)| membership)
+        .is_some_and(|membership| membership.0 == ids);
     match *last_is_mobile {
-        None => {
+        None if same_membership => {
             // First observation since this fight's HUD spawned: `spawn_hud`
             // already built the bar for the correct breakpoint, so just
             // record the baseline instead of rebuilding redundantly.
             *last_is_mobile = Some(viewport.is_mobile);
             return;
         }
-        Some(previous) if previous == viewport.is_mobile => return,
-        Some(_) => {}
+        Some(previous) if previous == viewport.is_mobile && same_membership => return,
+        _ => {}
     }
     *last_is_mobile = Some(viewport.is_mobile);
-    if let Ok(old_bar) = action_bar.single() {
+    if let Ok((old_bar, _)) = action_bar.single() {
         // Only the replaced subtree loses focus. A live pause/settings/HUD
         // control must survive a background breakpoint rebuild. Walk parents
         // too: focus may name a control's descendant, not just its Button.
@@ -1408,7 +1477,7 @@ pub(super) fn rebuild_action_bar_on_breakpoint_change(
             &ui_font,
             &panel_texture,
             viewport.is_mobile,
-            &extra,
+            &descriptors,
             &icons,
             &viewport,
             &letterbox,
@@ -1507,6 +1576,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         app.update();
@@ -1536,6 +1606,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         app.insert_resource(ViewportInfo {
@@ -1725,6 +1796,7 @@ mod tests {
                                     ActionRestriction::Movement => &[ActionRestriction::Movement],
                                     ActionRestriction::Strikes => &[ActionRestriction::Strikes],
                                     ActionRestriction::Taunts => &[ActionRestriction::Taunts],
+                                    ActionRestriction::Spells => &[ActionRestriction::Spells],
                                 },
                                 ..FIGHT_DEBUFF
                             },
@@ -2193,6 +2265,7 @@ mod tests {
             definition: crate::character::CharacterDefinition::legacy_human(
                 crate::character::PlayerAppearance::default(),
             ),
+            caster: crate::spells::CasterState::default(),
         });
         app.insert_resource(CombatRng(strikes_rng(4)));
         // Register the eighth descriptor *before* the fight screen (and thus
@@ -2459,6 +2532,7 @@ mod tests {
                 definition: crate::character::CharacterDefinition::legacy_human(
                     crate::character::PlayerAppearance::default(),
                 ),
+                caster: crate::spells::CasterState::default(),
             });
             app.insert_resource(CombatRng(strikes_rng(4)));
             app.insert_resource(ViewportInfo {
@@ -3023,6 +3097,7 @@ mod tests {
                 definition: crate::character::CharacterDefinition::legacy_human(
                     crate::character::PlayerAppearance::default(),
                 ),
+                caster: crate::spells::CasterState::default(),
             });
             app.insert_resource(CombatRng(strikes_rng(4)));
             app.insert_resource(ExtraDescriptors(vec![ActionDescriptor {

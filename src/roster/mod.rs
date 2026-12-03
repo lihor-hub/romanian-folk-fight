@@ -98,6 +98,8 @@ pub struct Opponent {
     pub aggression: f32,
     /// Catalog items the opponent spawns equipped with.
     pub equipment: &'static [ItemId],
+    /// Explicit training, not inferred from positive NPC magic.
+    pub known_spells: crate::spells::KnownSpells,
     /// Which runtime cutout skeleton the arena should render for this entry.
     pub cutout_template: CutoutTemplate,
     /// Bosses get a distinct label color, an announcer intro, and double XP.
@@ -110,6 +112,13 @@ pub struct Opponent {
     /// ladder entry reads as visually distinct on top of the shared folk
     /// palette. See `docs/art-direction.md`.
     pub accent_hue: Color,
+}
+
+impl Opponent {
+    const fn with_spells(mut self, known: crate::spells::KnownSpells) -> Self {
+        self.known_spells = known;
+        self
+    }
 }
 
 /// Shorthand for a ladder entry; keeps the [`LADDER`] table readable. The
@@ -133,6 +142,7 @@ const fn opponent(
         attrs,
         aggression,
         equipment,
+        known_spells: crate::spells::KnownSpells::EMPTY,
         cutout_template,
         is_boss,
         intro_line,
@@ -300,7 +310,8 @@ pub static LADDER: [Opponent; 10] = [
         false,
         "Solomonarul a coborât de pe nori, cu grindina în traistă.",
         SOLOMONAR_HUE,
-    ),
+    )
+    .with_spells(crate::spells::KnownSpells::FIRE),
     opponent(
         "Balaur cu trei capete",
         8,

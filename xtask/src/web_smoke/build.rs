@@ -515,7 +515,330 @@ fn identity(
     })
 }
 
+// Diagnostics inspect only the already captured comparison operands. None of
+// these classification rules participate in acceptance or rewrite an identity.
+fn diagnostic_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn diagnostic_version(value: &str) -> bool {
+    let core = value.split(['-', '+']).next().unwrap_or("");
+    value.len() <= 96
+        && core.contains('.')
+        && core
+            .split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-+".contains(c))
+}
+
+fn diagnostic_banner(value: &str, name: &str) -> bool {
+    let Some(rest) = value.strip_prefix(name).and_then(|s| s.strip_prefix(' ')) else {
+        return false;
+    };
+    let (version, suffix) = rest.split_once(' ').unwrap_or((rest, ""));
+    diagnostic_version(version)
+        && (suffix.is_empty()
+            || (suffix.starts_with('(')
+                && suffix.ends_with(')')
+                && suffix[1..suffix.len() - 1]
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " ._-".contains(c))))
+}
+
+fn diagnostic_tool(key: &str, value: &str) -> bool {
+    if value.len() > 2048 {
+        return false;
+    }
+    match key {
+        "rustc" => {
+            let mut lines = value.lines();
+            diagnostic_banner(lines.next().unwrap_or(""), "rustc")
+                && lines.all(|line| match line.split_once(": ") {
+                    Some(("binary", v)) => v == "rustc",
+                    Some(("commit-hash", v)) => v == "unknown" || diagnostic_hex(v, 40),
+                    Some(("commit-date", v)) => {
+                        v == "unknown"
+                            || (v.len() == 10
+                                && v.bytes().enumerate().all(|(i, b)| {
+                                    if i == 4 || i == 7 {
+                                        b == b'-'
+                                    } else {
+                                        b.is_ascii_digit()
+                                    }
+                                }))
+                    }
+                    Some(("host", v)) => {
+                        !v.is_empty()
+                            && v.len() <= 96
+                            && v.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    }
+                    Some(("release" | "LLVM version", v)) => diagnostic_version(v),
+                    _ => false,
+                })
+        }
+        "cargo" | "trunk" | "sccache" => diagnostic_banner(value, key),
+        "wasm-bindgen-Default Version"
+        | "wasm-bindgen-Installed Version"
+        | "wasm-bindgen-selected-from-lock"
+        | "wasm-opt-Default Version"
+        | "wasm-opt-Installed Version" => {
+            value == "n/a"
+                || diagnostic_version(value)
+                || value
+                    .strip_prefix("version_")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
+fn diagnostic_input_path(path: &str) -> bool {
+    (matches!(
+        path,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "xtask/Cargo.toml"
+            | "Trunk.toml"
+            | "index.html"
+            | "manifest.webmanifest"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+    ) || ["src/", "assets/", "xtask/src/"]
+        .iter()
+        .any(|p| path.starts_with(p)))
+        && path
+            .split('/')
+            .all(|s| !s.is_empty() && s != "." && s != ".." && s != ".local")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
+fn diagnostic_value(value: Option<&str>, safe: bool) -> serde_json::Value {
+    match value {
+        None => serde_json::Value::Null,
+        Some(v) if safe => serde_json::Value::String(v.into()),
+        Some(_) => serde_json::json!({"redacted": true}),
+    }
+}
+
+fn diagnostic_row(
+    stderr: &mut impl std::io::Write,
+    field: &str,
+    consumer_expected: serde_json::Value,
+    bundle_manifest_actual: serde_json::Value,
+) -> std::io::Result<()> {
+    #[derive(Serialize)]
+    struct Difference<'a> {
+        field: &'a str,
+        consumer_expected: serde_json::Value,
+        bundle_manifest_actual: serde_json::Value,
+    }
+    serde_json::to_writer(
+        &mut *stderr,
+        &Difference {
+            field,
+            consumer_expected,
+            bundle_manifest_actual,
+        },
+    )?;
+    stderr.write_all(b"\n")
+}
+
+fn diagnostic_map(
+    stderr: &mut impl std::io::Write,
+    field: &str,
+    expected: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    let mut hidden = [0usize; 2];
+    for key in expected
+        .keys()
+        .chain(actual.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let e = expected.get(key).map(String::as_str);
+        let a = actual.get(key).map(String::as_str);
+        if e == a {
+            continue;
+        }
+        let known = if field == "inputs" {
+            expected.contains_key(key) && diagnostic_input_path(key)
+        } else {
+            matches!(
+                key.as_str(),
+                "rustc"
+                    | "cargo"
+                    | "trunk"
+                    | "sccache"
+                    | "wasm-bindgen-Default Version"
+                    | "wasm-bindgen-Installed Version"
+                    | "wasm-bindgen-selected-from-lock"
+                    | "wasm-opt-Default Version"
+                    | "wasm-opt-Installed Version"
+            )
+        };
+        if !known {
+            hidden[0] += usize::from(e.is_some());
+            hidden[1] += usize::from(a.is_some());
+            continue;
+        }
+        let safe = |v: Option<&str>| {
+            v.is_none_or(|v| {
+                if field == "inputs" {
+                    diagnostic_hex(v, 64)
+                } else {
+                    diagnostic_tool(key, v)
+                }
+            })
+        };
+        diagnostic_row(
+            stderr,
+            &format!("{field}.{key}"),
+            diagnostic_value(e, safe(e)),
+            diagnostic_value(a, safe(a)),
+        )?;
+    }
+    if hidden != [0, 0] {
+        diagnostic_row(
+            stderr,
+            &format!("{field}.<unclassified>"),
+            serde_json::json!({"redacted":true,"present_differing_entries":hidden[0]}),
+            serde_json::json!({"redacted":true,"present_differing_entries":hidden[1]}),
+        )?;
+    }
+    Ok(())
+}
+
+fn diagnostic_provenance(value: &Provenance) -> (&str, [Option<&str>; 4]) {
+    match value {
+        Provenance::Local => ("local", [None; 4]),
+        Provenance::Github {
+            repository,
+            run,
+            attempt,
+            sha,
+        } => (
+            "github",
+            [Some(repository), Some(run), Some(attempt), Some(sha)],
+        ),
+    }
+}
+
+fn identity_diagnostics(
+    manifest: &Manifest,
+    expected: &Identity,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if manifest.format != 1 {
+        diagnostic_row(stderr, "format", 1.into(), manifest.format.into())?;
+    }
+    let actual = &manifest.identity;
+    if expected.variant != actual.variant {
+        diagnostic_row(
+            stderr,
+            "variant",
+            expected.variant.name().into(),
+            actual.variant.name().into(),
+        )?;
+    }
+    for (field, e, a) in [
+        (
+            "profile",
+            expected.profile.as_str(),
+            actual.profile.as_str(),
+        ),
+        ("target", &expected.target, &actual.target),
+        ("optimizer", &expected.optimizer, &actual.optimizer),
+        ("public_url", &expected.public_url, &actual.public_url),
+    ] {
+        if e == a {
+            continue;
+        }
+        let safe = |v: &str| match field {
+            "profile" => matches!(v, "release" | "dev" | "test" | "bench"),
+            "target" => matches!(
+                v,
+                "wasm32-unknown-unknown" | "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+            ),
+            "optimizer" => matches!(v, "-Oz" | "-Os" | "-O0" | "-O1" | "-O2" | "-O3"),
+            "public_url" => v == "/",
+            _ => false,
+        };
+        diagnostic_row(
+            stderr,
+            field,
+            diagnostic_value(Some(e), safe(e)),
+            diagnostic_value(Some(a), safe(a)),
+        )?;
+    }
+    if expected.cargo_incremental != actual.cargo_incremental {
+        diagnostic_row(
+            stderr,
+            "cargo_incremental",
+            serde_json::json!(expected.cargo_incremental),
+            serde_json::json!(actual.cargo_incremental),
+        )?;
+    }
+    diagnostic_map(stderr, "inputs", &expected.inputs, &actual.inputs)?;
+    diagnostic_map(stderr, "tools", &expected.tools, &actual.tools)?;
+    let (ek, ev) = diagnostic_provenance(&expected.provenance);
+    let (ak, av) = diagnostic_provenance(&actual.provenance);
+    if ek != ak {
+        diagnostic_row(stderr, "provenance.kind", ek.into(), ak.into())?;
+    }
+    for ((field, e), a) in ["repository", "run", "attempt", "sha"]
+        .into_iter()
+        .zip(ev)
+        .zip(av)
+    {
+        if e == a {
+            continue;
+        }
+        let safe = |v: Option<&str>| {
+            v.is_none_or(|v| match field {
+                "repository" => v.split_once('/').is_some_and(|(owner, repo)| {
+                    !owner.is_empty()
+                        && owner.len() <= 39
+                        && owner
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && !repo.is_empty()
+                        && repo.len() <= 100
+                        && !matches!(repo, "." | ".." | ".local")
+                        && repo
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                }),
+                "run" | "attempt" => {
+                    !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit())
+                }
+                "sha" => diagnostic_hex(v, 40),
+                _ => false,
+            })
+        };
+        diagnostic_row(
+            stderr,
+            &format!("provenance.{field}"),
+            diagnostic_value(e, safe(e)),
+            diagnostic_value(a, safe(a)),
+        )?;
+    }
+    Ok(())
+}
+
 fn validate(path: &Path, expected: &Identity) -> Result<Bundle> {
+    validate_with_diagnostics(path, expected, &mut std::io::stderr().lock())
+}
+
+fn validate_with_diagnostics(
+    path: &Path,
+    expected: &Identity,
+    stderr: &mut impl std::io::Write,
+) -> Result<Bundle> {
     if io(fs::symlink_metadata(path))?.file_type().is_symlink() {
         return Err(error("symlinked bundle root"));
     }
@@ -534,6 +857,7 @@ fn validate(path: &Path, expected: &Identity) -> Result<Bundle> {
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|_| error("missing/corrupt bundle manifest"))?;
     if manifest.format != 1 || &manifest.identity != expected {
+        let _ = identity_diagnostics(&manifest, expected, stderr);
         return Err(error("bundle input/config/tool/provenance mismatch"));
     }
     let dist = path.join("dist");
@@ -783,6 +1107,476 @@ mod tests {
         io(fs::create_dir(dist.join("assets")))?;
         io(fs::write(dist.join("assets/example.txt"), "asset"))?;
         Ok(())
+    }
+
+    #[test]
+    fn sealed_identity_rejection_reports_actual_expected_and_manifest_tool_difference() {
+        let f = Fixture::new();
+        let mut actual = f.identity(Variant::Production);
+        actual.tools.insert("trunk".into(), "trunk 0.21.14".into());
+        publish(&f.destination(), actual.clone(), fake_build, || {
+            Ok(actual.clone())
+        })
+        .unwrap();
+        let mut expected = actual;
+        expected
+            .tools
+            .insert("trunk".into(), "trunk 0.21.15".into());
+        let mut stderr = Vec::new();
+        let error = validate_with_diagnostics(&f.destination(), &expected, &mut stderr)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "smoke bundle: bundle input/config/tool/provenance mismatch"
+        );
+        assert!(format!("{error:?}").contains("label: \"web-smoke: usage\""));
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "{\"field\":\"tools.trunk\",\"consumer_expected\":\"trunk 0.21.15\",\"bundle_manifest_actual\":\"trunk 0.21.14\"}\n"
+        );
+    }
+
+    fn diagnostic_fixture() -> Identity {
+        Identity {
+            variant: Variant::Production,
+            profile: "release".into(),
+            target: "wasm32-unknown-unknown".into(),
+            optimizer: "-Oz".into(),
+            cargo_incremental: Some(false),
+            public_url: "/".into(),
+            inputs: BTreeMap::from([("src/main.rs".into(), "a".repeat(64))]),
+            tools: BTreeMap::from([("trunk".into(), "trunk 0.21.14".into())]),
+            provenance: Provenance::Github {
+                repository: "public/repo".into(),
+                run: "123".into(),
+                attempt: "1".into(),
+                sha: "a".repeat(40),
+            },
+        }
+    }
+
+    fn diagnostic_records(expected: &Identity, actual: &Manifest) -> Vec<serde_json::Value> {
+        let mut bytes = Vec::new();
+        identity_diagnostics(actual, expected, &mut bytes).unwrap();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn typed_diagnostics_cover_every_recipe_leaf_and_equal_values_are_quiet() {
+        let expected = diagnostic_fixture();
+        let mut actual = Manifest {
+            format: 1,
+            identity: expected.clone(),
+            outputs: BTreeMap::new(),
+        };
+        assert!(diagnostic_records(&expected, &actual).is_empty());
+        type Change = (&'static str, fn(&mut Manifest));
+        let changes: [Change; 7] = [
+            ("format", |m| m.format = 2),
+            ("variant", |m| m.identity.variant = Variant::Review),
+            ("profile", |m| m.identity.profile = "dev".into()),
+            ("target", |m| {
+                m.identity.target = "aarch64-unknown-linux-gnu".into()
+            }),
+            ("optimizer", |m| m.identity.optimizer = "-Os".into()),
+            ("cargo_incremental", |m| m.identity.cargo_incremental = None),
+            ("public_url", |m| {
+                m.identity.public_url = "/unclassified/".into()
+            }),
+        ];
+        for (field, change) in changes {
+            actual.format = 1;
+            actual.identity = expected.clone();
+            change(&mut actual);
+            let rows = diagnostic_records(&expected, &actual);
+            assert_eq!(rows.len(), 1, "{field}");
+            assert_eq!(rows[0]["field"], field);
+            assert_ne!(
+                rows[0]["consumer_expected"], rows[0]["bundle_manifest_actual"],
+                "{field}"
+            );
+        }
+        actual.identity = expected.clone();
+        actual.identity.cargo_incremental = Some(true);
+        assert_eq!(
+            diagnostic_records(&expected, &actual)[0]["bundle_manifest_actual"],
+            true
+        );
+        actual.identity.variant = Variant::Review;
+        actual.identity.optimizer = "-O3".into();
+        let rows = diagnostic_records(&expected, &actual);
+        assert_eq!(
+            rows.iter()
+                .map(|v| v["field"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["variant", "optimizer", "cargo_incremental"]
+        );
+    }
+
+    #[test]
+    fn typed_diagnostics_cover_all_provenance_leaves_and_missing_local_fields() {
+        let expected = diagnostic_fixture();
+        for index in 0..4 {
+            let mut actual = Manifest {
+                format: 1,
+                identity: expected.clone(),
+                outputs: BTreeMap::new(),
+            };
+            if let Provenance::Github {
+                repository,
+                run,
+                attempt,
+                sha,
+            } = &mut actual.identity.provenance
+            {
+                match index {
+                    0 => *repository = "other/repo".into(),
+                    1 => *run = "456".into(),
+                    2 => *attempt = "2".into(),
+                    _ => *sha = "b".repeat(40),
+                }
+            }
+            let rows = diagnostic_records(&expected, &actual);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0]["field"],
+                format!(
+                    "provenance.{}",
+                    ["repository", "run", "attempt", "sha"][index]
+                )
+            );
+            assert_ne!(
+                rows[0]["consumer_expected"],
+                rows[0]["bundle_manifest_actual"]
+            );
+        }
+        let actual = Manifest {
+            format: 1,
+            identity: Identity {
+                provenance: Provenance::Local,
+                ..expected.clone()
+            },
+            outputs: BTreeMap::new(),
+        };
+        let rows = diagnostic_records(&expected, &actual);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["bundle_manifest_actual"], "local");
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|r| r["bundle_manifest_actual"].is_null())
+        );
+        let reverse = diagnostic_records(
+            &actual.identity,
+            &Manifest {
+                format: 1,
+                identity: expected,
+                outputs: BTreeMap::new(),
+            },
+        );
+        assert!(
+            reverse[1..]
+                .iter()
+                .all(|r| r["consumer_expected"].is_null())
+        );
+    }
+
+    #[test]
+    fn typed_diagnostics_preserve_known_multiline_utf8_tool_differences_and_missing_versions() {
+        let expected = diagnostic_fixture();
+        for (key, value) in [
+            (
+                "rustc",
+                "rustc 1.100.0-nightly-șț (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0-nightly-șț\nLLVM version: 23.1.5",
+            ),
+            ("cargo", "cargo 1.100.0 (3acc79c0c 2026-11-05)"),
+            ("trunk", "trunk 0.21.15"),
+            ("sccache", "sccache 0.20.1"),
+            ("wasm-bindgen-Default Version", "0.2.89"),
+            ("wasm-bindgen-Installed Version", "n/a"),
+            ("wasm-bindgen-selected-from-lock", "0.2.126"),
+            ("wasm-opt-Default Version", "version_123"),
+            ("wasm-opt-Installed Version", "version_124"),
+        ] {
+            let mut actual = Manifest {
+                format: 1,
+                identity: expected.clone(),
+                outputs: BTreeMap::new(),
+            };
+            actual.identity.tools.insert(key.into(), value.into());
+            let rows = diagnostic_records(&expected, &actual);
+            assert_eq!(rows.len(), 1, "{key}");
+            assert_eq!(rows[0]["field"], format!("tools.{key}"));
+            assert_eq!(rows[0]["bundle_manifest_actual"], value);
+            if key != "trunk" {
+                assert!(rows[0]["consumer_expected"].is_null());
+            }
+            let reverse = diagnostic_records(
+                &actual.identity,
+                &Manifest {
+                    format: 1,
+                    identity: expected.clone(),
+                    outputs: BTreeMap::new(),
+                },
+            );
+            assert_eq!(reverse[0]["consumer_expected"], value);
+        }
+        let mut actual = Manifest {
+            format: 1,
+            identity: expected.clone(),
+            outputs: BTreeMap::new(),
+        };
+        actual
+            .identity
+            .tools
+            .insert("wasm-bindgen-Installed Version".into(), "0.2.126".into());
+        let mut e = expected;
+        e.tools
+            .insert("wasm-bindgen-Installed Version".into(), "n/a".into());
+        let rows = diagnostic_records(&e, &actual);
+        assert_eq!(rows[0]["consumer_expected"], "n/a");
+        assert_eq!(rows[0]["bundle_manifest_actual"], "0.2.126");
+    }
+
+    #[test]
+    fn typed_diagnostics_classify_input_presence_digest_and_redact_unknown_paths() {
+        let expected = diagnostic_fixture();
+        let mut actual = Manifest {
+            format: 1,
+            identity: expected.clone(),
+            outputs: BTreeMap::new(),
+        };
+        actual
+            .identity
+            .inputs
+            .insert("src/main.rs".into(), "b".repeat(64));
+        let rows = diagnostic_records(&expected, &actual);
+        assert_eq!(rows[0]["consumer_expected"], "a".repeat(64));
+        assert_eq!(rows[0]["bundle_manifest_actual"], "b".repeat(64));
+        actual.identity.inputs.remove("src/main.rs");
+        assert!(diagnostic_records(&expected, &actual)[0]["bundle_manifest_actual"].is_null());
+        actual
+            .identity
+            .inputs
+            .insert("src/UNKNOWN_PRIVATE_SENTINEL".into(), "c".repeat(64));
+        let rows = diagnostic_records(&expected, &actual);
+        assert_eq!(rows[1]["field"], "inputs.<unclassified>");
+        assert_eq!(
+            rows[1]["bundle_manifest_actual"]["present_differing_entries"],
+            1
+        );
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("PRIVATE_SENTINEL")
+        );
+    }
+
+    #[test]
+    fn typed_diagnostics_redact_unsafe_keys_values_paths_and_controls_without_hiding_difference() {
+        let mut expected = diagnostic_fixture();
+        expected
+            .tools
+            .insert("UNKNOWN_KEY_SENTINEL".into(), "OLD_VALUE_SENTINEL".into());
+        let mut actual = Manifest {
+            format: 1,
+            identity: expected.clone(),
+            outputs: BTreeMap::new(),
+        };
+        actual
+            .identity
+            .tools
+            .insert("UNKNOWN_KEY_SENTINEL".into(), "NEW_VALUE_SENTINEL".into());
+        actual.identity.tools.insert(
+            "rustc".into(),
+            "rustc 1.100.0\nsecret: PRIVATE_SENTINEL".into(),
+        );
+        actual.identity.tools.insert(
+            "cargo".into(),
+            "cargo 1.100.0 (PRIVATE_SENTINEL=/secret)".into(),
+        );
+        actual.identity.tools.insert(
+            "trunk".into(),
+            "trunk 0.21.15\u{1b}[31mPRIVATE_SENTINEL".into(),
+        );
+        actual.identity.inputs.insert(
+            ".local/state/gh/device-id/PRIVATE_SENTINEL".into(),
+            "d".repeat(64),
+        );
+        actual
+            .identity
+            .inputs
+            .insert("src/main.rs".into(), "/private/PRIVATE_SENTINEL".into());
+        actual.identity.profile = "PRIVATE_SENTINEL".into();
+        actual.identity.target = "/PRIVATE_SENTINEL".into();
+        actual.identity.optimizer = "PRIVATE_SENTINEL".into();
+        actual.identity.public_url = "https://PRIVATE_SENTINEL".into();
+        actual.identity.provenance = Provenance::Github {
+            repository: ".local/PRIVATE_SENTINEL".into(),
+            run: "PRIVATE_SENTINEL".into(),
+            attempt: "\nPRIVATE_SENTINEL".into(),
+            sha: "PRIVATE_SENTINEL".into(),
+        };
+        let rows = diagnostic_records(&expected, &actual);
+        let text = serde_json::to_string(&rows).unwrap();
+        for secret in ["SENTINEL", ".local", "/secret", "device-id", "\\u001b"] {
+            assert!(!text.contains(secret), "leaked {secret}");
+        }
+        assert!(rows.iter().any(|r| r["field"] == "tools.<unclassified>"
+            && r["consumer_expected"]["present_differing_entries"] == 1
+            && r["bundle_manifest_actual"]["present_differing_entries"] == 1));
+        for field in [
+            "profile",
+            "target",
+            "optimizer",
+            "public_url",
+            "tools.rustc",
+            "tools.cargo",
+            "tools.trunk",
+            "inputs.src/main.rs",
+            "provenance.repository",
+            "provenance.run",
+            "provenance.attempt",
+            "provenance.sha",
+        ] {
+            assert!(rows.iter().any(|r| r["field"] == field && r["bundle_manifest_actual"]["redacted"] == true), "{field}");
+        }
+        for path in [
+            "src/../PRIVATE_SENTINEL",
+            "src/.local/PRIVATE_SENTINEL",
+            "src/PRIVATE_SENTINEL\n",
+            "/src/PRIVATE_SENTINEL",
+        ] {
+            assert!(!diagnostic_input_path(path));
+        }
+    }
+
+    #[test]
+    fn typed_diagnostics_valid_sealed_fixture_and_earlier_seal_parse_errors_are_quiet() {
+        let f = Fixture::new();
+        let expected = f.ready();
+        let mut stderr = Vec::new();
+        assert!(validate_with_diagnostics(&f.destination(), &expected, &mut stderr).is_ok());
+        assert!(stderr.is_empty());
+        let manifest = f.destination().join("manifest.json");
+        fs::write(&manifest, b"invalid").unwrap();
+        assert!(
+            validate_with_diagnostics(&f.destination(), &expected, &mut stderr)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("tampered manifest")
+        );
+        assert!(stderr.is_empty());
+        // Seal only synthetic invalid JSON to reach the existing strict parse guard.
+        fs::write(f.destination().join("manifest.blake3"), digest(b"invalid")).unwrap();
+        assert!(
+            validate_with_diagnostics(&f.destination(), &expected, &mut stderr)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing/corrupt bundle manifest")
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn typed_diagnostics_sealed_synthetic_format_mismatch_is_still_rejected() {
+        let f = Fixture::new();
+        let expected = f.ready();
+        let bytes = serde_json::to_vec(&Manifest {
+            format: 2,
+            identity: expected.clone(),
+            outputs: BTreeMap::new(),
+        })
+        .unwrap();
+        fs::write(f.destination().join("manifest.json"), &bytes).unwrap();
+        fs::write(f.destination().join("manifest.blake3"), digest(&bytes)).unwrap();
+        let mut stderr = Vec::new();
+        let error = validate_with_diagnostics(&f.destination(), &expected, &mut stderr)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "smoke bundle: bundle input/config/tool/provenance mismatch"
+        );
+        let row: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(row["field"], "format");
+        assert_eq!(row["consumer_expected"], 1);
+        assert_eq!(row["bundle_manifest_actual"], 2);
+    }
+
+    #[test]
+    fn typed_diagnostics_reject_malformed_known_banners_and_digests_without_exposing_values() {
+        for (key, value) in [
+            ("cargo", "cargo missing-version PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\nhost: /private/PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\ncommit-hash: PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\ncommit-date: PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\nbinary: PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\nrelease: PRIVATE_SENTINEL"),
+            ("rustc", "rustc 1.100.0\nLLVM version: PRIVATE_SENTINEL"),
+            (
+                "wasm-bindgen-Installed Version",
+                "0.2.126 /private/PRIVATE_SENTINEL",
+            ),
+            ("wasm-opt-Installed Version", "version_PRIVATE_SENTINEL"),
+            ("sccache", "sccache 0.20.1 (PRIVATE_SENTINEL\t)"),
+        ] {
+            let expected = diagnostic_fixture();
+            let mut actual = Manifest {
+                format: 1,
+                identity: expected.clone(),
+                outputs: BTreeMap::new(),
+            };
+            actual.identity.tools.insert(key.into(), value.into());
+            let rows = diagnostic_records(&expected, &actual);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["bundle_manifest_actual"]["redacted"], true, "{key}");
+            assert!(
+                !serde_json::to_string(&rows)
+                    .unwrap()
+                    .contains("PRIVATE_SENTINEL")
+            );
+        }
+        assert!(!diagnostic_hex(&"g".repeat(64), 64));
+        assert!(!diagnostic_hex(&"a".repeat(63), 64));
+        assert!(!diagnostic_hex(&format!("{}\n", "a".repeat(64)), 64));
+    }
+
+    #[test]
+    fn typed_diagnostics_broken_writer_preserves_original_sealed_fixture_rejection() {
+        struct Broken(usize);
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let f = Fixture::new();
+        let mut expected = f.ready();
+        expected
+            .tools
+            .insert("trunk".into(), "trunk 0.21.15".into());
+        let mut stderr = Broken(0);
+        let error = validate_with_diagnostics(&f.destination(), &expected, &mut stderr)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "smoke bundle: bundle input/config/tool/provenance mismatch"
+        );
+        assert!(format!("{error:?}").contains("label: \"web-smoke: usage\""));
+        assert_eq!(stderr.0, 1);
+        assert!(validate_with_diagnostics(&f.destination(), &expected, &mut Vec::new()).is_err());
     }
 
     #[test]

@@ -500,6 +500,7 @@ mod tests {
         let (store, _cell) = SaveStore::in_memory();
         app.insert_resource(store);
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: PLAYER_ATTRIBUTES,
             appearance: crate::character::PlayerAppearance::default(),

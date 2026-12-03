@@ -2,6 +2,7 @@
 //! Phone overflow uses the existing scroll widget and, when the actual free
 //! band is insufficient, the existing pause overlay (not another modal).
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::{LineBreak, LineHeight};
 use bevy::transform::TransformSystems;
@@ -9,7 +10,7 @@ use bevy::ui::UiSystems;
 
 use super::effect_adapters::effect_summaries;
 use super::effects::InstanceId;
-use super::hud::{ActionBarRoot, FighterPanelRoot, HudScreen, LogPanelRoot};
+use super::hud::{ActionBarRoot, FighterPanelRoot, HudScreen, LogPanelRoot, Pool, PoolRow};
 use super::position::CombatSide;
 use super::systems::CombatEffects;
 use crate::core::{GameState, LetterboxRect, UiFont, ViewportInfo, logical_node_rect};
@@ -110,13 +111,30 @@ impl Plugin for EffectUiPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ScrollInputPlugin)
             .add_systems(
+                PostUpdate,
+                super::hud::sync_log_accessibility
+                    .after(bevy::ui::UiSystems::PostLayout)
+                    .before(bevy::a11y::AccessibilitySystems::Update)
+                    .run_if(in_state(GameState::Fight)),
+            )
+            .add_systems(
+                Last,
+                (
+                    super::hud::measure_log_painted_extent,
+                    super::hud::settle_log_reader,
+                )
+                    .chain()
+                    .run_if(in_state(GameState::Fight)),
+            )
+            .add_systems(
                 Update,
                 (
                     sync_summaries.in_set(EffectSummarySync),
-                    anchor_desktop_log,
+                    anchor_log_below_expanded_status.after(super::hud::update_bar_fills),
                     // Settings already drives this shared helper; do not
                     // apply the same wheel/touch delta twice while it is open.
                     scroll_with_wheel_and_touch
+                        .in_set(crate::ui_widgets::ScrollInputSet)
                         .run_if(not(resource_exists::<crate::settings::SettingsOpen>)),
                 )
                     .chain()
@@ -125,7 +143,7 @@ impl Plugin for EffectUiPlugin {
             )
             .add_systems(
                 PostUpdate,
-                place_phone_strip
+                (place_phone_strip, super::hud::settle_log_scroll_mount)
                     .after(UiSystems::Layout)
                     .before(TransformSystems::Propagate)
                     .run_if(in_state(GameState::Fight)),
@@ -240,37 +258,275 @@ pub(super) fn pause_details() -> impl Bundle {
     )
 }
 
-/// Move the live log, never recreate it or alter its history. The absent-
-/// effect/phone branch restores every changed placement field from the legacy
-/// HUD constructor, so viewport and effect transitions cannot accumulate drift.
-fn anchor_desktop_log(
+fn laid_out_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Option<Rect> {
+    let rect = logical_node_rect(transform, node);
+    (rect.min.is_finite() && rect.max.is_finite() && rect.width() > 0.0 && rect.height() > 0.0)
+        .then_some(rect)
+}
+
+type LogPoolNodes<'w, 's> = Query<
+    'w,
+    's,
+    (&'static PoolRow, &'static Node),
+    (Without<LogPanelRoot>, Without<super::hud::LogText>),
+>;
+type PlacedLogRoots<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Node,
+        &'static ChildOf,
+        Option<&'static super::hud::BoundedPhoneLog>,
+        Option<&'static bevy::a11y::AccessibilityNode>,
+    ),
+    With<LogPanelRoot>,
+>;
+
+/// One placement authority for the same live log, never its history/limits.
+/// Extra visible pool rows use measured status geometry, not spell/preset/name
+/// offsets. Nongrowth placement remains exactly the legacy constructor.
+/// Panel/HUD measurements exclude the absolute log: no layout self-feedback.
+#[derive(SystemParam)]
+struct LogPlacementReads<'w, 's> {
+    viewport: Res<'w, ViewportInfo>,
+    letterbox: Res<'w, LetterboxRect>,
+    effects: Option<Res<'w, CombatEffects>>,
+    roots:
+        Query<'w, 's, (Entity, &'static ComputedNode, &'static UiGlobalTransform), With<HudScreen>>,
+    panels: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static FighterPanelRoot,
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+        ),
+    >,
+    pools: LogPoolNodes<'w, 's>,
+    banners: Query<
+        'w,
+        's,
+        (
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+            &'static Visibility,
+            &'static BackgroundColor,
+        ),
+        With<crate::announcer::BannerPanel>,
+    >,
+    texts: Query<'w, 's, (Entity, &'static bevy::text::TextLayoutInfo), With<super::hud::LogText>>,
+    pause: Query<'w, 's, Entity, With<super::pause::PauseButton>>,
+}
+
+fn anchor_log_below_expanded_status(
     mut commands: Commands,
-    viewport: Res<ViewportInfo>,
-    effects: Option<Res<CombatEffects>>,
-    roots: Query<Entity, With<HudScreen>>,
-    panels: Query<(Entity, &FighterPanelRoot)>,
-    mut logs: Query<(Entity, &mut Node, &ChildOf), With<LogPanelRoot>>,
+    reads: LogPlacementReads,
+    mut focus: ResMut<crate::ui_widgets::focus::InputFocus>,
+    mut text_nodes: Query<&mut Node, (With<super::hud::LogText>, Without<LogPanelRoot>)>,
+    mut logs: PlacedLogRoots,
 ) {
-    let Ok(root) = roots.single() else {
+    let LogPlacementReads {
+        viewport,
+        letterbox,
+        effects,
+        roots,
+        panels,
+        pools,
+        banners,
+        texts,
+        pause,
+    } = reads;
+    let Ok((root, root_node, root_transform)) = roots.single() else {
         return;
     };
+    let visible_extra_pool = |side: CombatSide| {
+        pools.iter().any(|(row, node)| {
+            row.pool == Pool::Mana && row.side == side && node.display != Display::None
+        })
+    };
     let expanded = !viewport.is_mobile
-        && effects
-            .as_ref()
-            .is_some_and(|effects| effects.0.on(CombatSide::Enemy).next().is_some());
+        && (visible_extra_pool(CombatSide::Enemy)
+            || effects
+                .as_ref()
+                .is_some_and(|effects| effects.0.on(CombatSide::Enemy).next().is_some()));
+    let phone_growth = viewport.is_mobile
+        && (visible_extra_pool(CombatSide::Player) || visible_extra_pool(CombatSide::Enemy));
+    let phone_rect = if phone_growth {
+        let Some(root_rect) = laid_out_rect(root_node, root_transform) else {
+            return;
+        };
+        let mut ceiling = letterbox.position.y - GAP;
+        for (_, _, node, transform) in &panels {
+            let Some(panel) = laid_out_rect(node, transform) else {
+                return;
+            };
+            ceiling = ceiling.min(panel.min.y - GAP);
+        }
+        let mut intervals = vec![(GAP, ceiling)];
+        for (node, transform, visibility, background) in &banners {
+            if *visibility == Visibility::Hidden || background.0.alpha() <= 0. {
+                continue;
+            }
+            let Some(banner) = laid_out_rect(node, transform) else {
+                return;
+            };
+            let mut next = Vec::new();
+            for (lo, hi) in intervals {
+                if banner.max.y + GAP <= lo || banner.min.y - GAP >= hi {
+                    next.push((lo, hi));
+                } else {
+                    if banner.min.y - GAP > lo {
+                        next.push((lo, banner.min.y - GAP));
+                    }
+                    if banner.max.y + GAP < hi {
+                        next.push((banner.max.y + GAP, hi));
+                    }
+                }
+            }
+            intervals = next;
+        }
+        let Some((lo, hi)) = intervals
+            .into_iter()
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+        else {
+            return;
+        };
+        let outline = crate::ui_widgets::focus::FOCUS_RING_OUTSET;
+        let inset = crate::theme::PANEL_BORDER_INSET;
+        // Existing15px/default1.2 log line: nominal threshold only; actual
+        // glyph/clip readability and measured key page advance are proof gates.
+        let min_content = 15. * 1.2 + 1.;
+        if hi - lo < 2. * outline + 2. * inset + min_content {
+            return;
+        }
+        let Ok((_, text)) = texts.single() else {
+            return;
+        };
+        let unit = root_node.inverse_scale_factor();
+        if !unit.is_finite() || unit <= 0. {
+            return;
+        }
+        // Snap INWARD at the real physical-pixel scale. Never spend the8px
+        // obstacle gap or unchanged5px outline on rounded UI borders.
+        let lower = ((lo + outline) / unit).ceil() * unit;
+        let upper = ((hi - outline) / unit).floor() * unit;
+        let intrinsic = text.size.y + 2. * inset;
+        let minimum = ((2. * inset + min_content) / unit).ceil() * unit;
+        let height = (intrinsic.max(minimum).min(upper - lower) / unit).floor() * unit;
+        if height < minimum {
+            return;
+        }
+        Some(Rect::from_corners(
+            Vec2::new(0., upper - height - root_rect.min.y),
+            Vec2::new(root_rect.width(), upper - root_rect.min.y),
+        ))
+    } else {
+        None
+    };
     let parent = if expanded {
         panels
             .iter()
-            .find(|(_, panel)| panel.0 == CombatSide::Enemy)
-            .map(|(entity, _)| entity)
+            .find(|(_, panel, _, _)| panel.0 == CombatSide::Enemy)
+            .map(|(entity, _, _, _)| entity)
             .unwrap_or(root)
     } else {
         root
     };
     let legacy = super::hud::log_layout(viewport.is_mobile);
-    for (entity, mut node, current_parent) in &mut logs {
-        if current_parent.parent() != parent {
+    for (entity, mut node, current_parent, bounded, accessibility) in &mut logs {
+        let mut log_parent = parent;
+        if let Some(slot) = phone_rect {
+            if let Some(bounded) = bounded {
+                log_parent = bounded.focus_group;
+            }
+            if node.height != Val::Px(slot.height()) {
+                node.height = Val::Px(slot.height());
+            }
+            if bounded.is_none() {
+                let Ok((text, _)) = texts.single() else {
+                    continue;
+                };
+                let Ok(original_text_node) = text_nodes.get(text).cloned() else {
+                    continue;
+                };
+                let group = commands
+                    .spawn((
+                        crate::ui_widgets::focus::TabGroup::new(-2),
+                        bevy::picking::Pickable::IGNORE,
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(0.),
+                            top: Val::Px(0.),
+                            width: Val::Percent(100.),
+                            height: Val::Percent(100.),
+                            ..default()
+                        },
+                        ChildOf(root),
+                    ))
+                    .id();
+                log_parent = group;
+                let inner = commands
+                    .spawn((super::hud::log_scroll_viewport(), ChildOf(entity)))
+                    .id();
+                commands.entity(text).insert((ChildOf(inner), Label));
+                if let Ok(mut node) = text_nodes.get_mut(text) {
+                    node.flex_shrink = 0.;
+                }
+                commands.entity(entity).insert((
+                    super::hud::BoundedPhoneLog {
+                        focus_group: group,
+                        viewport: inner,
+                        mount_pending: true,
+                        reader: default(),
+                        original_text_node,
+                        original_accessibility: accessibility.cloned(),
+                    },
+                    crate::ui_widgets::ScrollTarget(inner),
+                    crate::ui_widgets::focus::Focusable,
+                    crate::ui_widgets::focus::TabIndex(0),
+                    super::hud::log_accessibility(),
+                ));
+            }
+        } else if let Some(bounded) = bounded {
+            crate::ui_widgets::focus::redirect_focus_if_inside(
+                &mut focus,
+                [entity, bounded.viewport],
+                pause.single().ok(),
+            );
+            if let Ok((text, _)) = texts.single() {
+                commands
+                    .entity(text)
+                    .insert(ChildOf(entity))
+                    .remove::<(Label, bevy::a11y::AccessibilityNode)>();
+                if let Ok(mut node) = text_nodes.get_mut(text) {
+                    *node = bounded.original_text_node.clone();
+                }
+            }
+            // Preserve the original root before recursive group teardown.
             commands.entity(entity).insert(ChildOf(parent));
+            commands.entity(bounded.viewport).despawn();
+            commands.entity(bounded.focus_group).despawn();
+            commands.entity(entity).remove::<(
+                super::hud::BoundedPhoneLog,
+                crate::ui_widgets::ScrollTarget,
+                crate::ui_widgets::focus::Focusable,
+                crate::ui_widgets::focus::TabGroup,
+                crate::ui_widgets::focus::TabIndex,
+                Outline,
+            )>();
+            if let Some(original) = &bounded.original_accessibility {
+                commands.entity(entity).insert(original.clone());
+            } else {
+                commands
+                    .entity(entity)
+                    .remove::<bevy::a11y::AccessibilityNode>();
+            }
+            node.height = legacy.height;
+        }
+        if current_parent.parent() != log_parent {
+            commands.entity(entity).insert(ChildOf(log_parent));
         }
         let (top, left, right, width, margin_top) = if expanded {
             (
@@ -282,7 +538,7 @@ fn anchor_desktop_log(
             )
         } else {
             (
-                legacy.top,
+                phone_rect.map_or(legacy.top, |rect| Val::Px(rect.min.y)),
                 legacy.left,
                 legacy.right,
                 legacy.width,

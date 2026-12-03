@@ -273,7 +273,8 @@ impl Plugin for ShopPlugin {
                             .or_else(resource_changed::<PlayerEquipment>),
                     ),
                     refresh_shop_preview_rig.run_if(resource_changed::<PlayerEquipment>),
-                    crate::ui_widgets::scroll_with_wheel_and_touch,
+                    crate::ui_widgets::scroll_with_wheel_and_touch
+                        .in_set(crate::ui_widgets::ScrollInputSet),
                 )
                     .chain()
                     .run_if(in_state(GameState::Shop)),
@@ -1374,6 +1375,7 @@ mod tests {
 
     fn player_character() -> PlayerCharacter {
         PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: PLAYER_ATTRIBUTES,
             appearance: crate::character::PlayerAppearance::default(),

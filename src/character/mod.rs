@@ -357,6 +357,8 @@ pub fn spawn_fighter(
                 max: max_stamina,
             },
             Equipment::default(),
+            crate::spells::Mana::full(&attrs),
+            crate::spells::KnownSpells::default(),
             marker,
         ))
         .id()

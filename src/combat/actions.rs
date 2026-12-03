@@ -68,6 +68,8 @@ pub enum ActionCategory {
     Utility,
     /// Social action Batjocură; also the existing seam for spells/consumables.
     Special,
+    /// Catalog-backed casts, present only for trained casters.
+    Spells,
 }
 
 /// One resource an action can cost (or restore). Only [`ActionCost::Stamina`]
@@ -81,6 +83,8 @@ pub enum ActionCost {
     Stamina(i32),
     /// Restores `n` stamina (Rest).
     Restore(i32),
+    /// The same Rest action also restores a base-positive actor's mana.
+    RestorePools { stamina: i32, mana: i32 },
     /// Spends `n` mana (unused today; reserved for spells).
     Mana(i32),
     /// Spends `n` of a consumable item (unused today; reserved for
@@ -99,6 +103,7 @@ impl ActionCost {
         match self {
             Self::Stamina(n) => format!("-{n} stamina"),
             Self::Restore(n) => format!("+{n} stamina"),
+            Self::RestorePools { stamina, mana } => format!("+{stamina} stamina · +{mana} mana"),
             Self::Mana(n) => format!("-{n} mana"),
             Self::Item(n) => format!("-{n}"),
             Self::None => "poziție".to_string(),
@@ -201,6 +206,8 @@ pub struct DescriptorContext<'a> {
     /// the command instead of disabling it.
     pub player_wall_pinned: bool,
     pub player_stamina: i32,
+    pub player_mana: crate::spells::Mana,
+    pub player_known: crate::spells::KnownSpells,
     pub player_attributes: Attributes,
     pub enemy_attributes: Attributes,
     pub presentation_busy: bool,
@@ -210,6 +217,22 @@ pub struct DescriptorContext<'a> {
 }
 
 impl DescriptorContext<'_> {
+    /// Real membership is available before duel entities: confirmed hero data,
+    /// not a magic-zero placeholder, supplies initial rows/categories.
+    pub fn with_caster(
+        mut self,
+        attributes: Attributes,
+        caster: crate::spells::CasterState,
+    ) -> Self {
+        self.player_attributes = attributes;
+        self.player_known = caster.known;
+        self.player_mana = crate::spells::Mana {
+            current: caster.current_mana,
+            max: stats::max_mana(&attributes),
+        };
+        self
+    }
+
     /// A permissive context for the action bar's very first (cosmetic)
     /// spawn, before [`CombatTurn`] exists: `combat::systems::init_turn`
     /// only inserts it once both fighters are queryable, so
@@ -234,6 +257,8 @@ impl DescriptorContext<'_> {
             separation: MIN_SEPARATION,
             player_wall_pinned: false,
             player_stamina: i32::MAX,
+            player_mana: crate::spells::Mana::default(),
+            player_known: crate::spells::KnownSpells::default(),
             player_attributes: Attributes::default(),
             enemy_attributes: Attributes::default(),
             presentation_busy: false,
@@ -263,6 +288,7 @@ pub fn action_label(action: CombatAction) -> &'static str {
         CombatAction::LeapForward => "Salt înainte",
         CombatAction::Imbrancire => "Îmbrâncire",
         CombatAction::Batjocura => "Batjocură",
+        CombatAction::Cast(spell) => spell.definition().name,
     }
 }
 
@@ -285,6 +311,7 @@ pub fn action_id(action: CombatAction) -> ActionId {
         CombatAction::LeapForward => "leap-forward",
         CombatAction::Imbrancire => "imbrancire",
         CombatAction::Batjocura => "batjocura",
+        CombatAction::Cast(spell) => spell.definition().action_id,
     }
 }
 
@@ -296,6 +323,7 @@ pub fn action_category(action: CombatAction) -> ActionCategory {
         }
         CombatAction::Block | CombatAction::Imbrancire => ActionCategory::Defense,
         CombatAction::Batjocura => ActionCategory::Special,
+        CombatAction::Cast(_) => ActionCategory::Spells,
         CombatAction::Rest => ActionCategory::Utility,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCategory::Movement
@@ -315,6 +343,7 @@ pub fn action_cost(action: CombatAction) -> ActionCost {
         | CombatAction::Imbrancire
         | CombatAction::Batjocura => ActionCost::Stamina(action.stamina_cost()),
         CombatAction::Rest => ActionCost::Restore(REST_RESTORE),
+        CombatAction::Cast(spell) => ActionCost::Mana(spell.definition().mana_cost),
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {
             ActionCost::None
         }
@@ -336,7 +365,10 @@ fn position_legal(action: CombatAction, separation: f32, wall_pinned: bool) -> b
             in_melee_reach(separation)
         }
         CombatAction::Imbrancire => super::engine::shove_rejection(separation, i32::MAX).is_none(),
-        CombatAction::Block | CombatAction::Rest | CombatAction::Batjocura => true,
+        CombatAction::Block
+        | CombatAction::Rest
+        | CombatAction::Batjocura
+        | CombatAction::Cast(_) => true,
         CombatAction::StepForward | CombatAction::LeapForward => separation > MIN_SEPARATION,
         CombatAction::StepBack => separation < MAX_SEPARATION && !wall_pinned,
     }
@@ -346,12 +378,13 @@ fn position_legal(action: CombatAction, separation: f32, wall_pinned: bool) -> b
 /// consumer that groups descriptors by [`ActionCategory`] iterates in this
 /// order, independent of [`ALL_ACTIONS`]'s own registration order — so
 /// reordering or extending that array never reorders the category controls.
-pub const CATEGORY_ORDER: [ActionCategory; 5] = [
+pub const CATEGORY_ORDER: [ActionCategory; 6] = [
     ActionCategory::Strikes,
     ActionCategory::Defense,
     ActionCategory::Movement,
     ActionCategory::Utility,
     ActionCategory::Special,
+    ActionCategory::Spells,
 ];
 
 /// The Romanian label for a category's primary control (#199's phone
@@ -364,6 +397,7 @@ pub fn category_label(category: ActionCategory) -> &'static str {
         ActionCategory::Movement => "Mișcare",
         ActionCategory::Utility => "Refacere",
         ActionCategory::Special => "Special",
+        ActionCategory::Spells => "Vrăji",
     }
 }
 
@@ -378,6 +412,7 @@ pub fn category_id(category: ActionCategory) -> &'static str {
         ActionCategory::Movement => "movement",
         ActionCategory::Utility => "utility",
         ActionCategory::Special => "special",
+        ActionCategory::Spells => "spells",
     }
 }
 
@@ -441,7 +476,10 @@ fn hit_chance(action: CombatAction, attacker: &Attributes, defender: &Attributes
             HEAVY_STRIKE_BASE_HIT,
         )),
         CombatAction::Batjocura => Some(super::engine::taunt_percent(attacker)),
-        CombatAction::Block | CombatAction::Rest | CombatAction::Imbrancire => None,
+        CombatAction::Block
+        | CombatAction::Rest
+        | CombatAction::Imbrancire
+        | CombatAction::Cast(_) => None,
         CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => None,
     }
 }
@@ -522,6 +560,7 @@ pub fn action_disabled_reason(
                 ActionRestriction::Movement => EFFECT_MOVEMENT_DISABLED_REASON,
                 ActionRestriction::Strikes => EFFECT_STRIKES_DISABLED_REASON,
                 ActionRestriction::Taunts => "Efect: batjocură blocată.",
+                ActionRestriction::Spells => "Efect: vrăji blocate.",
             }
             .into(),
         );
@@ -562,6 +601,9 @@ pub fn action_disabled_reason(
                 None
             }
         }
+        // Casting needs the actor's knowledge/mana context, supplied by the
+        // descriptor generator rather than this legacy stamina-only interface.
+        CombatAction::Cast(_) => Some("Stare de vrăji indisponibilă.".into()),
         CombatAction::Block | CombatAction::Rest => None,
         CombatAction::StepForward | CombatAction::LeapForward => {
             if separation <= MIN_SEPARATION {
@@ -610,8 +652,12 @@ pub fn action_enabled(
 
 /// Builds one descriptor for `action` from `ctx` — every field derived by
 /// calling into the functions above, never re-implemented inline.
-fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescriptor {
-    let disabled_reason = action_disabled_reason(
+fn descriptor_for(
+    action: CombatAction,
+    ctx: &DescriptorContext,
+    base_magic: u32,
+) -> ActionDescriptor {
+    let legacy_reason = action_disabled_reason(
         &ctx.turn,
         ctx.separation,
         ctx.player_wall_pinned,
@@ -620,13 +666,52 @@ fn descriptor_for(action: CombatAction, ctx: &DescriptorContext) -> ActionDescri
         action,
         ctx.effects,
     );
+    let disabled_reason = if let CombatAction::Cast(spell) = action {
+        // Reuse the existing busy/end/turn gates without the legacy function's
+        // conservative rejection of calls that lack caster context.
+        action_disabled_reason(
+            &ctx.turn,
+            ctx.separation,
+            ctx.player_wall_pinned,
+            ctx.player_stamina,
+            ctx.presentation_busy,
+            CombatAction::Rest,
+            ctx.effects,
+        )
+        .or_else(|| {
+            crate::spells::validate_cast(
+                spell,
+                crate::spells::CastContext {
+                    live: !ctx.turn.over,
+                    base_magic,
+                    effective_magic: ctx.player_attributes.magie,
+                    mana: ctx.player_mana,
+                    known: ctx.player_known,
+                    restricted: ctx.effects.is_some_and(|effects| {
+                        effects.is_restricted(CombatSide::Player, ActionRestriction::Spells)
+                    }),
+                },
+            )
+            .err()
+            .map(|reason| reason.reason(spell))
+        })
+    } else {
+        legacy_reason
+    };
     let id = action_id(action);
     ActionDescriptor {
         id,
         category: action_category(action),
         label: action_label(action),
         pictogram_id: id,
-        cost: action_cost(action),
+        cost: if action == CombatAction::Rest && base_magic > 0 {
+            ActionCost::RestorePools {
+                stamina: REST_RESTORE,
+                mana: crate::spells::MANA_REST_RESTORE,
+            }
+        } else {
+            action_cost(action)
+        },
         hit_chance: hit_chance(action, &ctx.player_attributes, &ctx.enemy_attributes).map(
             |chance| {
                 if matches!(
@@ -681,8 +766,14 @@ pub fn generate_action_descriptors(ctx: &DescriptorContext<'_>) -> Vec<ActionDes
             .attributes;
     }
     ALL_ACTIONS
-        .iter()
-        .map(|&action| descriptor_for(action, &projected))
+        .into_iter()
+        .chain(
+            ctx.player_known
+                .ids()
+                .filter(|_| ctx.player_attributes.magie > 0)
+                .map(CombatAction::Cast),
+        )
+        .map(|action| descriptor_for(action, &projected, ctx.player_attributes.magie))
         .collect()
 }
 
@@ -720,6 +811,8 @@ mod tests {
             separation,
             player_wall_pinned: wall_pinned,
             player_stamina: stamina,
+            player_mana: crate::spells::Mana::default(),
+            player_known: crate::spells::KnownSpells::default(),
             player_attributes: Attributes {
                 putere: 4,
                 agilitate: 2,
@@ -977,7 +1070,7 @@ mod tests {
 
     #[test]
     fn shove_descriptor_is_defense_but_shares_movement_legality_without_hit_roll() {
-        let descriptor = descriptor_for(CombatAction::Imbrancire, &ctx(PLAYER_TURN, 8));
+        let descriptor = descriptor_for(CombatAction::Imbrancire, &ctx(PLAYER_TURN, 8), 0);
         assert_eq!(descriptor.id, "imbrancire");
         assert_eq!(descriptor.pictogram_id, descriptor.id);
         assert_eq!(descriptor.label, "Îmbrâncire");
@@ -1584,7 +1677,7 @@ mod tests {
             CombatAction::StepBack,
             CombatAction::LeapForward,
         ] {
-            let descriptor = descriptor_for(action, &ctx(PLAYER_TURN, 50));
+            let descriptor = descriptor_for(action, &ctx(PLAYER_TURN, 50), 0);
             assert_eq!(descriptor.hit_chance, None, "{action:?}");
         }
     }
@@ -1630,7 +1723,7 @@ mod tests {
             CombatAction::StepBack,
             CombatAction::LeapForward,
         ] {
-            let descriptor = descriptor_for(action, &ctx(PLAYER_TURN, 50));
+            let descriptor = descriptor_for(action, &ctx(PLAYER_TURN, 50), 0);
             assert!(
                 !descriptor.sublabel().contains('%'),
                 "{action:?} sub-label {:?} must not show a percent",
@@ -1639,11 +1732,11 @@ mod tests {
         }
         // Non-strike sub-labels are exactly the cost line, unchanged.
         assert_eq!(
-            descriptor_for(CombatAction::Block, &ctx(PLAYER_TURN, 50)).sublabel(),
+            descriptor_for(CombatAction::Block, &ctx(PLAYER_TURN, 50), 0).sublabel(),
             "-3 stamina"
         );
         assert_eq!(
-            descriptor_for(CombatAction::Rest, &ctx(PLAYER_TURN, 50)).sublabel(),
+            descriptor_for(CombatAction::Rest, &ctx(PLAYER_TURN, 50), 0).sublabel(),
             "+20 stamina"
         );
     }
@@ -1661,6 +1754,7 @@ mod tests {
         let descriptor = descriptor_for(
             CombatAction::QuickStrike,
             &ctx(PLAYER_TURN, 50).with_attrs(attacker, defender),
+            0,
         );
         let chance = descriptor.hit_chance.expect("strikes carry a hit chance");
         assert!((HIT_PERCENT_MIN..=HIT_PERCENT_MAX).contains(&chance));

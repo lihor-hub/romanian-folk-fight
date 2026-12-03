@@ -21,7 +21,7 @@ pub const ABOUT: &str = "Focused Rust test suites (fast pure-logic units, one he
 pub const SUBCOMMANDS: &[(&str, &str)] = &[
     (
         "logic",
-        "Fast pure-logic unit tests: character/stats, combat engine+ai, creation draft, items, progression level curve, roster ladder.",
+        "Fast pure-logic unit tests: character/stats, combat engine+ai, creation draft, items, progression level curve, roster ladder, spell catalog/caster rules.",
     ),
     (
         "journey",
@@ -55,6 +55,7 @@ const LOGIC_FILTERS: &[&str] = &[
     "items::",
     "progression::level::",
     "roster::",
+    "spells::tests::",
 ];
 
 fn logic() -> Result<(), StepError> {
@@ -96,4 +97,17 @@ fn journey() -> Result<(), StepError> {
         effective_budget_ms(FOCUSED_TEST_BUDGET_MS),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LOGIC_FILTERS;
+
+    #[test]
+    fn logic_filters_include_spell_rules_but_not_nested_phone_reader_tests() {
+        assert!(LOGIC_FILTERS.iter().any(|filter| {
+            "spells::tests::spells_catalog_registers_every_stable_identity".contains(filter)
+        }));
+        assert!(!LOGIC_FILTERS.iter().any(|filter| "combat::action_palette::tests::shove_layout::spells::pointer::reader::spells_phone_reader_real_keys".contains(filter)));
+    }
 }

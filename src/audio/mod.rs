@@ -167,9 +167,13 @@ impl Sfx {
     }
 }
 
-/// Total mapping from combat events to sounds: every variant plays something.
-pub fn sfx_for(event: CombatEvent) -> Sfx {
-    match event {
+/// Accepted event mapping. Structured cast rejections are deliberately silent.
+pub fn sfx_for(event: CombatEvent) -> Option<Sfx> {
+    Some(match event {
+        // Rested already owns the accepted Rest's sound. Recovery is an
+        // additive fact, not a second audio action.
+        CombatEvent::OutOfMana { .. } | CombatEvent::ManaRecovered { .. } => return None,
+        CombatEvent::Cast { .. } => Sfx::Whoosh,
         CombatEvent::Missed
         | CombatEvent::Moved { .. }
         | CombatEvent::Shoved { .. }
@@ -182,7 +186,7 @@ pub fn sfx_for(event: CombatEvent) -> Sfx {
         CombatEvent::Rested { .. } => Sfx::Rest,
         CombatEvent::OutOfStamina => Sfx::Fail,
         CombatEvent::Defeated => Sfx::Defeated,
-    }
+    })
 }
 
 /// Marker + identity of the single looping music entity.
@@ -337,12 +341,10 @@ fn combat_sfx(
     mut events: MessageReader<CombatLogEvent>,
 ) {
     for event in events.read() {
-        spawn_sfx(
-            &mut commands,
-            &asset_server,
-            &settings,
-            sfx_for(event.event),
-        );
+        let Some(sfx) = sfx_for(event.event) else {
+            continue;
+        };
+        spawn_sfx(&mut commands, &asset_server, &settings, sfx);
     }
 }
 
@@ -555,7 +557,7 @@ mod tests {
                     chance_percent: 60,
                     roll: 0
                 }),
-                Sfx::Whoosh
+                Some(Sfx::Whoosh)
             );
             assert_eq!(
                 sfx_for(CombatEvent::TauntBackfired {
@@ -565,9 +567,44 @@ mod tests {
                     chance_percent: 8,
                     roll: 99
                 }),
-                Sfx::Whoosh
+                Some(Sfx::Whoosh)
             );
         }
+    }
+
+    #[test]
+    fn fire_consumer_audio_has_one_existing_whoosh_and_no_reject_or_mana_rest_sound() {
+        use crate::spells::{CastRejection, SpellId};
+        for reason in [
+            CastRejection::NotLiveDuel,
+            CastRejection::WrongTurn,
+            CastRejection::Busy,
+            CastRejection::UnknownSpell,
+            CastRejection::InsufficientMagic,
+            CastRejection::InvalidCasterState,
+            CastRejection::InsufficientMana,
+            CastRejection::Restricted,
+        ] {
+            assert_eq!(
+                sfx_for(CombatEvent::OutOfMana {
+                    spell: SpellId::DescantecDeFoc,
+                    reason
+                }),
+                None
+            );
+        }
+        assert_eq!(sfx_for(CombatEvent::ManaRecovered { amount: 7 }), None);
+        assert_eq!(
+            sfx_for(CombatEvent::Cast {
+                spell: SpellId::DescantecDeFoc,
+                source: crate::combat::CombatSide::Player,
+                target: crate::combat::CombatSide::Enemy,
+                mana_paid: 5,
+                dmg: 16,
+                guarded: false
+            }),
+            Some(Sfx::Whoosh)
+        );
     }
 
     #[test]
@@ -605,7 +642,7 @@ mod tests {
             (CombatEvent::Defeated, Sfx::Defeated),
         ];
         for (event, expected) in cases {
-            assert_eq!(sfx_for(event), expected, "{event:?}");
+            assert_eq!(sfx_for(event), Some(expected), "{event:?}");
         }
     }
 

@@ -336,6 +336,8 @@ fn taunt_hit_modifier_is_flat_owner_projection_and_descriptor_matches() {
         separation: 140.,
         player_wall_pinned: false,
         player_stamina: 50,
+        player_mana: crate::spells::Mana::default(),
+        player_known: crate::spells::KnownSpells::default(),
         player_attributes: attrs,
         enemy_attributes: attrs,
         presentation_busy: false,

@@ -59,6 +59,7 @@ const PREVIEW_Z: f32 = 25.0;
 /// confirm button and read by the fight screen.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct PlayerCharacter {
+    pub caster: crate::spells::CasterState,
     pub name: String,
     pub attributes: Attributes,
     pub appearance: PlayerAppearance,
@@ -192,7 +193,7 @@ impl Plugin for CreationPlugin {
                     update_choice_button_styles,
                     update_labels.run_if(resource_changed::<CharacterDraft>),
                     refresh_preview_rig.run_if(resource_changed::<CharacterDraft>),
-                    scroll_with_wheel_and_touch,
+                    scroll_with_wheel_and_touch.in_set(crate::ui_widgets::ScrollInputSet),
                 )
                     .chain()
                     .run_if(in_state(GameState::CharacterCreation)),
@@ -881,6 +882,7 @@ fn handle_creation_actions(
             CreationAction::Confirm => {
                 if draft.is_complete() {
                     commands.insert_resource(PlayerCharacter {
+                        caster: crate::spells::CasterState::new_hero(&draft.attributes()),
                         name: draft.name().to_string(),
                         attributes: draft.attributes(),
                         appearance: draft.appearance(),
@@ -1500,6 +1502,7 @@ mod tests {
             crate::arena::ArenaPlugin,
         ));
         arena.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_owned(),
             attributes: Attributes::default(),
             appearance: definition.appearance,

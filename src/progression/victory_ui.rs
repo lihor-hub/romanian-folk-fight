@@ -234,6 +234,7 @@ mod tests {
         ));
         app.add_message::<CombatLogEvent>();
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes::default(),
             appearance: crate::character::PlayerAppearance::default(),

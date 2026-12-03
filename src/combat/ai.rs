@@ -93,6 +93,18 @@ pub fn choose_action_at_separation(
     retreat_space: f32,
     rng: &mut impl Rng,
 ) -> CombatAction {
+    // Trained casters prefer the first affordable known spell, before the old
+    // stamina/social/movement ladder. Selection itself draws no RNG. Semantic
+    // restrictions are handled by the caller's single-Rest fallback.
+    if let Some(spell) = me.known_spells.ids().find(|spell| {
+        crate::spells::validate_cast(
+            *spell,
+            me.cast_context(me.attributes.magie, me.hp > 0 && foe.hp > 0, false),
+        )
+        .is_ok()
+    }) {
+        return CombatAction::Cast(spell);
+    }
     // Deterministic, resource-only affordability: no reach or weighted reroll.
     if me.attributes.carisma >= TAUNT_AI_MIN_CARISMA
         && me.stamina >= CombatAction::Batjocura.stamina_cost()
@@ -648,6 +660,9 @@ mod tests {
                 ),
                 CombatAction::Batjocura => {
                     panic!("sample {sample}: baseline-charisma legacy policy chose taunt")
+                }
+                CombatAction::Cast(_) => {
+                    panic!("sample {sample}: untrained legacy policy chose spell")
                 }
                 CombatAction::Block => {}
                 CombatAction::StepForward | CombatAction::StepBack | CombatAction::LeapForward => {

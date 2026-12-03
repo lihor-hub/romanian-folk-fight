@@ -1,0 +1,30 @@
+{
+  "camera_x": 0,
+  "camera_y": 0,
+  "enemy_staged_x": 110,
+  "enemy_x": 110,
+  "generated_opponent": {
+    "encounter_id": "ladder.hot_de_codru.v1",
+    "resolved_part_ids": [
+      "human.body.zvelt.v1",
+      "human.face.haiduc.v1",
+      "human.hair.plete.v1",
+      "human.torso.ie_altita.v1",
+      "human.legs.itari.v1",
+      "human.feet.opinci.v1"
+    ],
+    "seed": 11286431239923016000
+  },
+  "parallax": [
+    {
+      "base_x": 0,
+      "x": 0
+    },
+    {
+      "base_x": 0,
+      "x": 0
+    }
+  ],
+  "player_staged_x": -30,
+  "player_x": -30
+}

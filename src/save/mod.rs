@@ -218,6 +218,7 @@ mod tests {
             accent: crate::character::AccentColor::Storm,
         };
         app.insert_resource(PlayerCharacter {
+            caster: crate::spells::CasterState::default(),
             name: "Făt-Frumos".to_string(),
             attributes: Attributes {
                 putere: 4,
@@ -428,6 +429,7 @@ mod tests {
 /// a hand-constructed `SaveGame`. Run with `cargo test save::journeys --lib`.
 #[cfg(test)]
 mod journeys {
+    mod caster_checkpoint;
     use std::sync::{Arc, Mutex};
 
     use bevy::state::app::StatesPlugin;

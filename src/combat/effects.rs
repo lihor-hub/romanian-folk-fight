@@ -62,6 +62,7 @@ pub enum ActionRestriction {
     Movement,
     Strikes,
     Taunts,
+    Spells,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

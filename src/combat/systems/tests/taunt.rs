@@ -50,6 +50,7 @@ fn direct_taunt(
         &mut rng,
         &mut log,
         &mut lifecycle,
+        None,
     )
 }
 fn clear_messages(app: &mut App) {
